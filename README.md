@@ -44,7 +44,16 @@ default to a library root of `~/Movies/YouTube Transcript Manager`, 720p, YouTub
 Each Collection is a folder under the library root. Videos submitted on their own go to
 `Singles`, named by their title. Characters that file names can't contain are replaced with
 full-width lookalikes (`:` becomes `：`), and two videos with the same title get distinct names
-(`Title.mp4`, `Title (2).mp4`). Each Collection keeps its metadata in a hidden
+(`Title.mp4`, `Title (2).mp4`).
+
+A playlist URL (or a watch URL with `list=`) downloads the whole playlist into a Collection
+named after it, with each video numbered by its playlist position (`001 - Title.mp4`) so they
+sort in course order; positions past 999 keep all their digits (`1000 - Title.mp4`), which
+Finder still sorts correctly. A video listed twice in a playlist is downloaded once, at its
+first position. The Collection remembers its playlist, so it is found again even if the
+playlist or the folder is renamed. Submitting the playlist again, or pressing **Update** next
+to the Collection in the dashboard, downloads only the videos that are missing and
+transcribes those without a Transcript. Each Collection keeps its metadata in a hidden
 `.ytm-collection.json` (see `docs/adr/0004-collection-metadata-format.md`); unfinished downloads live in a hidden `.partial` folder and only appear
 once complete. Videos and Collections you add or remove in Finder show up in the dashboard.
 

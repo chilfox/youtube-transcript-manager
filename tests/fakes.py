@@ -10,6 +10,7 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from youtube_transcript_manager.adapters import (
     DownloadedVideo,
@@ -22,6 +23,7 @@ from youtube_transcript_manager.adapters import (
     VideoDetails,
     VideoEntry,
     VideoSourceError,
+    playlist_url,
     watch_url,
 )
 
@@ -65,11 +67,27 @@ class FakeVideo:
 
 
 @dataclass
+class FakePlaylist:
+    id: str
+    title: str
+    # Video ids in playlist order; a video may be listed more than once.
+    video_ids: list[str]
+
+    @property
+    def url(self) -> str:
+        return playlist_url(self.id)
+
+
+@dataclass
 class FakeVideoSource:
-    """Scripted YouTube: videos are registered by id and resolved from their watch URL.
-    Downloads write a placeholder MP4 (see `Placeholder`) recording what was asked for."""
+    """Scripted YouTube: videos are registered by id and resolved from their watch URL,
+    playlists from their playlist URL or a watch URL carrying `list=`. Downloads write a
+    placeholder MP4 (see `Placeholder`) recording what was asked for, and are recorded in
+    `downloaded`."""
 
     videos: dict[str, FakeVideo] = field(default_factory=dict)
+    playlists: dict[str, FakePlaylist] = field(default_factory=dict)
+    downloaded: list[str] = field(default_factory=list)
 
     def add_video(
         self,
@@ -84,7 +102,32 @@ class FakeVideoSource:
         self.videos[video_id] = video
         return video
 
+    def add_playlist(
+        self, playlist_id: str, title: str, videos: list[tuple[str, str]]
+    ) -> FakePlaylist:
+        """Register a playlist of `(video id, title)` pairs, registering the videos too."""
+        for video_id, video_title in videos:
+            if video_id not in self.videos:
+                self.add_video(video_id, video_title)
+        playlist = FakePlaylist(playlist_id, title, [video_id for video_id, _ in videos])
+        self.playlists[playlist_id] = playlist
+        return playlist
+
     def resolve(self, url: str) -> SingleVideo | Playlist:
+        # Like yt-dlp, a watch URL that carries `list=` resolves to the playlist.
+        list_id = next(iter(parse_qs(urlsplit(url).query).get("list", [])), None)
+        if list_id in self.playlists:
+            playlist = self.playlists[list_id]
+            entries = tuple(
+                VideoEntry(
+                    id=video_id,
+                    title=self.videos[video_id].title,
+                    url=watch_url(video_id),
+                    index=position,
+                )
+                for position, video_id in enumerate(playlist.video_ids, 1)
+            )
+            return Playlist(playlist.id, playlist.title, playlist.url, entries)
         for video in self.videos.values():
             if video.url == url:
                 return SingleVideo(VideoEntry(id=video.id, title=video.title, url=video.url))
@@ -101,6 +144,7 @@ class FakeVideoSource:
         on_progress: Callable[[float], None],
     ) -> DownloadedVideo:
         video = self._video(video_id)
+        self.downloaded.append(video_id)
         if video.failure is not None:
             (work_dir / "video.f136.mp4.part").write_bytes(b"half")
             raise VideoSourceError(video.failure)

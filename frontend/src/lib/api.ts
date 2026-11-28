@@ -109,6 +109,11 @@ function collectionPath(collection: string): string {
   return `/api/collections/${encodeURIComponent(collection)}`
 }
 
+/** Re-run a Linked Collection from its playlist: download what is missing, transcribe what has no Transcript. */
+export function updateCollection(collection: string): Promise<Job> {
+  return request<Job>(`${collectionPath(collection)}/update`, { method: 'POST' })
+}
+
 export function getVideos(collection: string): Promise<Video[]> {
   return request<Video[]>(`${collectionPath(collection)}/videos`)
 }

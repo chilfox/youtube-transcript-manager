@@ -18,6 +18,11 @@ def watch_url(video_id: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+def playlist_url(playlist_id: str) -> str:
+    """The canonical YouTube URL of a playlist."""
+    return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+
 @dataclass(frozen=True)
 class VideoEntry:
     """One video a URL resolved to. `index` is its 1-based playlist position, or None for a
@@ -93,7 +98,8 @@ class VideoSource(Protocol):
     """YouTube, as the rest of the tool sees it (yt-dlp in production)."""
 
     def resolve(self, url: str) -> SingleVideo | Playlist:
-        """Resolve a URL into one video or a playlist with its entries in order. Entries
+        """Resolve a URL into one video or a playlist with its entries in order, each with its
+        1-based position. A watch URL that carries `list=` resolves to that playlist. Entries
         carry no language or Subtitle tracks; those come from `probe()` or `download()`
         (docs/adr/0002)."""
         ...

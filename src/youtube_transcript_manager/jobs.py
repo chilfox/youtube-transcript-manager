@@ -2,7 +2,8 @@
 
 For now a Job runs to completion inside `submit`, one video at a time. Each video is
 downloaded into a hidden work folder and only moved into its Collection once complete,
-then given a Transcript unless it already has one.
+then given a Transcript unless it already has one. A video already in its Collection is
+not downloaded again, so re-submitting a playlist only fills in what is missing.
 """
 
 from __future__ import annotations
@@ -88,9 +89,32 @@ class Jobs:
         except VideoSourceError as exc:
             raise UnsupportedSubmissionError(str(exc)) from exc
         if isinstance(resolved, Playlist):
-            raise UnsupportedSubmissionError("Playlists are not supported yet.")
+            return self._fetch_playlist(url, resolved)
         singles = self._library.singles()
         return Job(url=url, videos=(self._fetch_into(singles, resolved.video),))
+
+    def update(self, collection_name: str) -> Job:
+        """Re-run a Linked Collection from the playlist it remembers: download the videos
+        it lacks and transcribe those without a Transcript. Raises NotFoundError and
+        UnsupportedSubmissionError."""
+        playlist = self._library.collection(collection_name).playlist
+        if playlist is None:
+            raise UnsupportedSubmissionError(
+                f"{collection_name} did not come from a YouTube playlist, so it cannot be updated."
+            )
+        return self.submit(playlist.url)
+
+    def _fetch_playlist(self, url: str, playlist: Playlist) -> Job:
+        """Bring every video of `playlist` into its Linked Collection. Videos already there
+        are only given a missing Transcript."""
+        try:
+            collection = self._library.linked(playlist)
+        except NewerMetadataError as exc:
+            raise UnsupportedSubmissionError(str(exc)) from exc
+        videos = tuple(
+            self._fetch_into(collection, entry) for entry in _first_occurrences(playlist)
+        )
+        return Job(url=url, videos=videos)
 
     def _fetch_into(self, collection: Collection, entry: VideoEntry) -> JobVideo:
         """Bring one video into `collection` (unless its file is already there), then give it
@@ -137,6 +161,17 @@ class Jobs:
             collection.discard_work(entry.id)
             raise
         return video, downloaded.details
+
+
+def _first_occurrences(playlist: Playlist) -> list[VideoEntry]:
+    """The playlist's entries, each video once, at its first position (docs/adr/0003)."""
+    seen: set[str] = set()
+    entries = []
+    for entry in playlist.entries:
+        if entry.id not in seen:
+            seen.add(entry.id)
+            entries.append(entry)
+    return entries
 
 
 def _ignore(_: float) -> None:

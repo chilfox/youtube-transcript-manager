@@ -86,6 +86,10 @@ def create_app(
     def list_collections() -> list[CollectionSummary]:
         return library.collections()
 
+    @app.post("/api/collections/{collection}/update")
+    def update_collection(collection: str) -> Job:
+        return jobs.update(collection)
+
     @app.get("/api/collections/{collection}/videos")
     def list_videos(collection: str) -> list[VideoOut]:
         return [VideoOut.model_validate(v) for v in library.collection(collection).videos()]
