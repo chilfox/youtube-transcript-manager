@@ -103,16 +103,16 @@ def test_metadata_from_a_newer_version_is_never_overwritten(harness: Harness) ->
 
 def test_a_transcript_source_is_reported_only_while_its_srt_exists(harness: Harness) -> None:
     harness.download("aaaaaaaaaaa", "Lecture")
-    document = _read(harness.singles)
-    document["videos"][0]["transcript_source"] = "youtube"
-    _write(harness.singles, document)
+    transcript = harness.singles / "Lecture.srt"
+    srt = transcript.read_bytes()
 
-    [before] = harness.videos("Singles")
-    (harness.singles / "Lecture.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n")
-    [after] = harness.videos("Singles")
+    transcript.unlink()
+    [deleted] = harness.videos("Singles")
+    transcript.write_bytes(srt)
+    [restored] = harness.videos("Singles")
 
-    assert (before["has_transcript"], before["transcript_source"]) == (False, None)
-    assert (after["has_transcript"], after["transcript_source"]) == (True, "youtube")
+    assert (deleted["has_transcript"], deleted["transcript_source"]) == (False, None)
+    assert (restored["has_transcript"], restored["transcript_source"]) == (True, "speech_model")
 
 
 def test_a_transcript_added_in_finder_counts_but_has_no_known_source(harness: Harness) -> None:

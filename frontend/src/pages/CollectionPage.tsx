@@ -1,13 +1,42 @@
-import { ChevronLeft, Play } from 'lucide-react'
+import { Captions, CaptionsOff, ChevronLeft, Play } from 'lucide-react'
 import { useCallback } from 'react'
 import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { getVideos, openVideo, type Video } from '@/lib/api'
+import { getVideos, openVideo, type TranscriptSource, type Video } from '@/lib/api'
 import { useRefreshing } from '@/lib/useRefreshing'
 
 const ADDED = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+
+const SOURCE_LABELS: Record<TranscriptSource, string> = {
+  speech_model: 'Speech model',
+  youtube: 'YouTube subtitles',
+}
+
+/** Whether the video has a Transcript and, when known, where it came from. */
+function TranscriptStatus({ video }: { video: Video }) {
+  if (!video.has_transcript) {
+    return (
+      <span className="flex w-36 shrink-0 items-center gap-1.5 text-sm text-muted-foreground">
+        <CaptionsOff className="size-4 shrink-0" aria-hidden />
+        No transcript
+      </span>
+    )
+  }
+  // A Transcript added in Finder has no known source.
+  const label =
+    video.transcript_source === null ? 'Transcript' : SOURCE_LABELS[video.transcript_source]
+  return (
+    <span
+      title={`Transcript: ${label}`}
+      className="flex w-36 shrink-0 items-center gap-1.5 text-sm text-muted-foreground"
+    >
+      <Captions className="size-4 shrink-0 text-foreground" aria-hidden />
+      <span className="truncate">{label}</span>
+    </span>
+  )
+}
 
 function VideoList({ collection, videos }: { collection: string; videos: Video[] }) {
   if (videos.length === 0) {
@@ -38,7 +67,8 @@ function VideoList({ collection, videos }: { collection: string; videos: Video[]
               </span>
             )}
             <span className="min-w-0 flex-1 truncate">{video.title}</span>
-            <span className="shrink-0 text-sm text-muted-foreground">
+            <TranscriptStatus video={video} />
+            <span className="w-44 shrink-0 text-right text-sm tabular-nums text-muted-foreground">
               {ADDED.format(new Date(video.added_at))}
             </span>
             <Play

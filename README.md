@@ -48,6 +48,22 @@ full-width lookalikes (`:` becomes `：`), and two videos with the same title ge
 `.ytm-collection.json` (see `docs/adr/0004-collection-metadata-format.md`); unfinished downloads live in a hidden `.partial` folder and only appear
 once complete. Videos and Collections you add or remove in Finder show up in the dashboard.
 
+## Transcripts
+
+After a video is downloaded, its speech is recognised locally with
+[Breeze-ASR-25](https://huggingface.co/eoleedi/Breeze-ASR-25-mlx) through mlx-whisper and
+converted to Traditional Chinese with Taiwanese phrasing (OpenCC `s2twp`). The Transcript is
+saved next to the video with the same name (`Title.srt` beside `Title.mp4`), so VLC and IINA load
+it automatically. A video whose Transcript failed is transcribed again when you resubmit it.
+
+The model (about 3 GB) is downloaded into the Hugging Face cache (`~/.cache/huggingface`) the
+first time a video is transcribed. If that download stalls, Hugging Face's Xet transfer is the
+usual cause: stop the tool and start it with Xet disabled once, until the model is in the cache:
+
+```sh
+HF_HUB_DISABLE_XET=1 uv run ytm
+```
+
 ## Upgrading yt-dlp
 
 When YouTube changes and downloads start failing, upgrade yt-dlp (and its challenge solver):

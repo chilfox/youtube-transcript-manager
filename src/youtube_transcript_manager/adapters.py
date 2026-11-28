@@ -129,10 +129,18 @@ class Segment:
     text: str
 
 
-class Transcriber(Protocol):
-    """Converts an audio or video file into timed segments (mlx-whisper + Breeze)."""
+class TranscriptionError(Exception):
+    """The speech model could not transcribe a file. `str()` is a reason meant for the
+    user."""
 
-    def transcribe(self, media: Path) -> list[Segment]: ...
+
+class Transcriber(Protocol):
+    """The speech model (mlx-whisper + Breeze-ASR-25 in production)."""
+
+    def transcribe(self, media: Path) -> list[Segment]:
+        """Recognise the speech in an audio or video file as timed segments in time order.
+        Raises TranscriptionError."""
+        ...
 
 
 class Opener(Protocol):

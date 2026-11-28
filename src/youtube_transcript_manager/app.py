@@ -64,7 +64,7 @@ def create_app(
     store = SettingsStore(settings_path, default_library_root=default_library_root)
     app = FastAPI(title="YouTube Transcript Manager")
     library = Library(lambda: Path(store.get().library_root))
-    jobs = Jobs(library, adapters.video_source, store.get)
+    jobs = Jobs(library, adapters.video_source, store.get, adapters.transcriber_factory)
 
     @app.exception_handler(InvalidSettingsError)
     async def invalid_settings(_: Request, exc: InvalidSettingsError) -> JSONResponse:

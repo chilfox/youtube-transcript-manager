@@ -1,7 +1,8 @@
 """Jobs: the work triggered by submitting one URL.
 
 For now a Job runs to completion inside `submit`, one video at a time. Each video is
-downloaded into a hidden work folder and only moved into its Collection once complete.
+downloaded into a hidden work folder and only moved into its Collection once complete,
+then given a Transcript unless it already has one.
 """
 
 from __future__ import annotations
@@ -13,12 +14,21 @@ from typing import Literal
 from youtube_transcript_manager.adapters import (
     DownloadOptions,
     Playlist,
+    Transcriber,
+    TranscriptionError,
     VideoEntry,
     VideoSource,
     VideoSourceError,
 )
-from youtube_transcript_manager.library import Collection, Library, NewerMetadataError
+from youtube_transcript_manager.library import (
+    Collection,
+    Library,
+    LibraryVideo,
+    NewerMetadataError,
+    NotFoundError,
+)
 from youtube_transcript_manager.settings import Settings
+from youtube_transcript_manager.transcripts import TranscriptBuilder
 
 VideoStatus = Literal["done", "failed"]
 
@@ -63,10 +73,14 @@ class Jobs:
         library: Library,
         video_source: VideoSource,
         settings: Callable[[], Settings],
+        transcriber_factory: Callable[[], Transcriber],
     ) -> None:
         self._library = library
         self._video_source = video_source
         self._settings = settings
+        self._transcriber_factory = transcriber_factory
+        # Created on first use: the real Transcriber loads the speech model.
+        self._builder: TranscriptBuilder | None = None
 
     def submit(self, url: str) -> Job:
         """Resolve `url` and download what it points to. Raises UnsupportedSubmissionError."""
@@ -80,10 +94,26 @@ class Jobs:
         return Job(url=url, videos=(self._fetch_into(singles, resolved.video),))
 
     def _fetch_into(self, collection: Collection, entry: VideoEntry) -> JobVideo:
-        """Bring one video into `collection`, unless its file is already there."""
-        existing = collection.find(entry.id)
-        if existing is not None:
-            return JobVideo.of(entry, collection, "done", file=existing.file)
+        """Bring one video into `collection` (unless its file is already there), then give it
+        a Transcript (unless it has one)."""
+        video = collection.find(entry.id)
+        if video is None:
+            downloaded = self._download(collection, entry)
+            if isinstance(downloaded, JobVideo):
+                return downloaded
+            video = downloaded
+        if not video.has_transcript:
+            try:
+                transcript = self._transcript_builder().build(video.path)
+                video = collection.add_transcript(video.file, transcript.srt, transcript.source)
+            except (TranscriptionError, NewerMetadataError, NotFoundError, OSError) as exc:
+                return JobVideo.of(
+                    entry, collection, "failed", file=video.file, error=f"Transcript: {exc}"
+                )
+        return JobVideo.of(entry, collection, "done", file=video.file)
+
+    def _download(self, collection: Collection, entry: VideoEntry) -> LibraryVideo | JobVideo:
+        """Download one video into `collection`; a failed JobVideo if that fails."""
         settings = self._settings()
         options = DownloadOptions(
             max_height=settings.max_resolution, connections=settings.connections_per_video
@@ -98,7 +128,12 @@ class Jobs:
         except BaseException:
             collection.discard_work(entry.id)
             raise
-        return JobVideo.of(entry, collection, "done", file=video.file)
+        return video
+
+    def _transcript_builder(self) -> TranscriptBuilder:
+        if self._builder is None:
+            self._builder = TranscriptBuilder(self._transcriber_factory())
+        return self._builder
 
 
 def _ignore(_: float) -> None:

@@ -18,6 +18,7 @@ from youtube_transcript_manager.adapters import (
     Segment,
     SingleVideo,
     SubtitleTrack,
+    TranscriptionError,
     VideoDetails,
     VideoEntry,
     VideoSourceError,
@@ -109,11 +110,22 @@ class FakeVideoSource:
             raise VideoSourceError("This video is unavailable") from None
 
 
+@dataclass
 class FakeTranscriber:
-    def __init__(self, segments: list[Segment] | None = None) -> None:
-        self.segments = segments or []
+    """Scripted speech model: every file "says" `segments`, or fails with `failure`.
+    Records which files it was asked to transcribe; `after` runs once it has succeeded."""
+
+    segments: list[Segment] = field(default_factory=lambda: [Segment(0.0, 2.0, "大家好")])
+    failure: str | None = None
+    after: Callable[[], None] | None = None
+    transcribed: list[Path] = field(default_factory=list)
 
     def transcribe(self, media: Path) -> list[Segment]:
+        self.transcribed.append(media)
+        if self.failure is not None:
+            raise TranscriptionError(self.failure)
+        if self.after is not None:
+            self.after()
         return list(self.segments)
 
 

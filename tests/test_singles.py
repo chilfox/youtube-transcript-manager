@@ -73,7 +73,7 @@ def test_the_collection_metadata_records_each_videos_id_title_and_source_url(
                 "index": None,
                 "file": "Lecture： 1.mp4",
                 "downloaded_at": metadata["videos"][0]["downloaded_at"],
-                "transcript_source": None,
+                "transcript_source": "speech_model",
             }
         ],
     }
@@ -97,7 +97,7 @@ def test_titles_are_sanitised_into_safe_file_names(
 
     harness.submit(video.url)
 
-    assert visible_files(harness.singles) == [file]
+    assert visible_files(harness.singles) == [file, file.removesuffix(".mp4") + ".srt"]
     [listed] = client.get("/api/collections/Singles/videos").json()
     assert listed["title"] == title
 
@@ -109,10 +109,11 @@ def test_a_very_long_chinese_title_is_cut_to_fit_the_file_name_limit(
 
     harness.submit(video.url)
 
-    [name] = visible_files(harness.singles)
-    assert name.startswith("機機機")
-    assert name.endswith(".mp4")
-    assert len(name.encode()) <= 255
+    [file, transcript] = visible_files(harness.singles)
+    assert file.startswith("機機機")
+    assert file.endswith(".mp4")
+    assert transcript == file.removesuffix(".mp4") + ".srt"
+    assert len(file.encode()) <= 255
 
 
 def test_different_videos_with_the_same_title_get_distinct_names(
@@ -126,7 +127,14 @@ def test_different_videos_with_the_same_title_get_distinct_names(
         harness.submit(video.url)
 
     singles = harness.singles
-    assert visible_files(singles) == ["Lecture (2).mp4", "Lecture.mp4", "lecture (3).mp4"]
+    assert visible_files(singles) == [
+        "Lecture (2).mp4",
+        "Lecture (2).srt",
+        "Lecture.mp4",
+        "Lecture.srt",
+        "lecture (3).mp4",
+        "lecture (3).srt",
+    ]
     assert Placeholder.read(singles / "Lecture.mp4").video_id == first.id
     assert Placeholder.read(singles / "Lecture (2).mp4").video_id == second.id
     assert Placeholder.read(singles / "lecture (3).mp4").video_id == third.id
@@ -142,7 +150,7 @@ def test_submitting_a_video_already_in_singles_does_not_download_it_again(
 
     job = harness.submit(video.url)
 
-    assert visible_files(harness.singles) == ["Lecture.mp4"]
+    assert visible_files(harness.singles) == ["Lecture.mp4", "Lecture.srt"]
     assert Placeholder.read(harness.singles / "Lecture.mp4").max_height == 720
     assert job["videos"] == [
         {

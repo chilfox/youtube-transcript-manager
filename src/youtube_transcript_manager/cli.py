@@ -11,9 +11,10 @@ from pathlib import Path
 
 import uvicorn
 
-from youtube_transcript_manager.adapters import Adapters, MacOpener, Segment
+from youtube_transcript_manager.adapters import Adapters, MacOpener
 from youtube_transcript_manager.app import create_app
 from youtube_transcript_manager.settings import SettingsDocumentError
+from youtube_transcript_manager.speech import BreezeTranscriber
 from youtube_transcript_manager.youtube import YtDlpVideoSource
 
 HOST = "127.0.0.1"
@@ -21,17 +22,10 @@ PORT = 8765
 SETTINGS_FILENAME = "settings.json"
 
 
-class _PendingTranscriber:
-    """Placeholder until the mlx-whisper Transcriber lands."""
-
-    def transcribe(self, media: Path) -> list[Segment]:
-        raise NotImplementedError("local transcription is not available yet")
-
-
 def production_adapters() -> Adapters:
     return Adapters(
         video_source=YtDlpVideoSource(),
-        transcriber_factory=_PendingTranscriber,
+        transcriber_factory=BreezeTranscriber,
         opener=MacOpener(),
     )
 

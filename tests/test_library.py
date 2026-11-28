@@ -100,6 +100,7 @@ def test_a_name_freed_in_finder_can_be_reused(harness: Harness, client: TestClie
     harness.download("aaaaaaaaaaa", "Lecture")
     singles = harness.singles
     (singles / "Lecture.mp4").unlink()
+    (singles / "Lecture.srt").unlink()
 
     harness.download("bbbbbbbbbbb", "Lecture")
 
@@ -112,10 +113,11 @@ def test_a_video_deleted_in_finder_is_downloaded_again_when_resubmitted(
 ) -> None:
     harness.download("aaaaaaaaaaa", "Lecture")
     (harness.singles / "Lecture.mp4").unlink()
+    (harness.singles / "Lecture.srt").unlink()
 
     harness.download("aaaaaaaaaaa", "Lecture")
 
-    assert visible_files(harness.singles) == ["Lecture.mp4"]
+    assert visible_files(harness.singles) == ["Lecture.mp4", "Lecture.srt"]
 
 
 def test_unreadable_metadata_does_not_hide_the_videos(harness: Harness, client: TestClient) -> None:

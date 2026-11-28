@@ -275,6 +275,26 @@ class Collection:
         self.discard_work(entry.id)
         return _video(target, record)
 
+    def add_transcript(self, file: str, srt: str, source: TranscriptSource) -> LibraryVideo:
+        """Write the Transcript of the video `file` next to it (same stem, `.srt`) and record
+        its source. The write is atomic: the `.srt` appears whole or not at all. Raises
+        NotFoundError if the video is gone, NewerMetadataError (writing nothing) if the
+        metadata is from a newer version."""
+        with self._lock:
+            stored = self._load()
+            stored.check_writable()
+            video = self.video(file)
+            target = video.path.with_suffix(".srt")
+            _write_atomically(target, srt.encode("utf-8"))
+            metadata = stored.metadata
+            videos = tuple(
+                r.model_copy(update={"transcript_source": source}) if r.file == file else r
+                for r in metadata.videos
+            )
+            if videos != metadata.videos:
+                self._write(metadata.model_copy(update={"videos": videos}))
+        return self.video(file)
+
     def _kind(self) -> CollectionKind:
         if self.name == SINGLES:
             return "singles"
@@ -330,16 +350,8 @@ class Collection:
         path.replace(path.with_name(f"{path.name}.unreadable-{stamp}"))
 
     def _write(self, metadata: CollectionMetadata) -> None:
-        document = metadata.model_dump(mode="json")
-        fd, tmp = tempfile.mkstemp(dir=self._path, prefix=f"{METADATA_FILENAME}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(document, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-            Path(tmp).replace(self._metadata_path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        document = json.dumps(metadata.model_dump(mode="json"), indent=2, ensure_ascii=False)
+        _write_atomically(self._metadata_path, f"{document}\n".encode())
 
 
 @dataclass(frozen=True)
@@ -387,6 +399,22 @@ def _video(path: Path, record: VideoRecord | None) -> LibraryVideo:
         transcript_source=record.transcript_source if has_transcript else None,
         path=path,
     )
+
+
+def _write_atomically(target: Path, content: bytes) -> None:
+    """Replace `target` with `content` so that readers see the old file or the whole new
+    one, never a part. The temporary file is hidden, so it is never listed."""
+    hidden = target.name if target.name.startswith(".") else f".{target.name}"
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f"{hidden}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        Path(tmp).replace(target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _remove_if_empty(folder: Path) -> None:
