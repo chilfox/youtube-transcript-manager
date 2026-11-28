@@ -6,10 +6,12 @@ import {
   Download,
   Hourglass,
   LoaderCircle,
+  RotateCw,
   WifiOff,
 } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router'
+import { toast } from 'sonner'
 
 import {
   Card,
@@ -19,8 +21,9 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
-import type { Job, JobVideo, VideoStatus } from '@/lib/api'
+import { retryVideo, type Job, type JobVideo, type VideoStatus } from '@/lib/api'
 import { isFinished, useJobs } from '@/lib/jobs'
 import { cn } from '@/lib/utils'
 
@@ -60,23 +63,74 @@ function VideoStatusLabel({ video }: { video: JobVideo }) {
   )
 }
 
-function VideoError({ video, className }: { video: JobVideo; className?: string }) {
-  if (video.status !== 'failed' || !video.error) return null
-  return <p className={cn('text-sm break-words text-destructive', className)}>{video.error}</p>
+/** Works on a failed video again. */
+function RetryButton({ job, position }: { job: Job; position: number }) {
+  const [working, setWorking] = useState(false)
+  const video = job.videos[position]
+
+  async function retry() {
+    setWorking(true)
+    try {
+      // The video's new state arrives over the Job stream.
+      await retryVideo(job.id, position)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  return (
+    <Button
+      variant="outline"
+      size="xs"
+      aria-label={`Retry ${video.title}`}
+      disabled={working}
+      onClick={() => void retry()}
+    >
+      <RotateCw className={working ? 'animate-spin' : undefined} aria-hidden />
+      Retry
+    </Button>
+  )
+}
+
+/** Why a video failed, with a button to try it again. */
+function VideoFailure({
+  job,
+  position,
+  className,
+}: {
+  job: Job
+  position: number
+  className?: string
+}) {
+  const video = job.videos[position]
+  if (video.status !== 'failed') return null
+  return (
+    <div className={cn('flex items-center gap-3', className)}>
+      <p className="min-w-0 flex-1 text-sm break-words text-destructive">
+        {video.error ?? 'Failed for an unknown reason.'}
+      </p>
+      <RetryButton job={job} position={position} />
+    </div>
+  )
 }
 
 /** One video of a playlist's Job, numbered by its place in the Job. */
-function VideoRow({ video, number }: { video: JobVideo; number: number }) {
+function VideoRow({ job, position }: { job: Job; position: number }) {
+  const video = job.videos[position]
   return (
-    <li className="flex flex-col gap-0.5 py-2" data-status={video.status}>
+    <li className="flex flex-col gap-1 py-2" data-status={video.status}>
       <div className="flex items-center gap-3">
-        <span className="w-8 shrink-0 text-sm tabular-nums text-muted-foreground">{number}</span>
+        <span className="w-8 shrink-0 text-sm tabular-nums text-muted-foreground">
+          {position + 1}
+        </span>
         <span className="min-w-0 flex-1 truncate text-sm" title={video.title}>
           {video.title}
         </span>
         <VideoStatusLabel video={video} />
       </div>
-      <VideoError video={video} className="pl-11" />
+      <VideoFailure job={job} position={position} className="pl-11" />
     </li>
   )
 }
@@ -104,14 +158,15 @@ function CollectionLink({ name }: { name: string }) {
 
 function JobItem({ job }: { job: Job }) {
   const finished = job.videos.every(isFinished)
-  const [open, setOpen] = useState(!finished)
+  // Open while there is something to watch or retry.
+  const [open, setOpen] = useState(!finished || job.videos.some((v) => v.status === 'failed'))
   const settled = job.videos.filter(isFinished).length
 
   // A video submitted on its own: the Job is that one video.
   if (job.videos.length === 1) {
     const [video] = job.videos
     return (
-      <li className="flex flex-col gap-0.5 py-3" data-job={job.id} data-status={video.status}>
+      <li className="flex flex-col gap-1 py-3" data-job={job.id} data-status={video.status}>
         <div className="flex items-center gap-3">
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="truncate text-sm font-medium" title={video.title}>
@@ -123,7 +178,7 @@ function JobItem({ job }: { job: Job }) {
           </span>
           <VideoStatusLabel video={video} />
         </div>
-        <VideoError video={video} />
+        <VideoFailure job={job} position={0} />
       </li>
     )
   }
@@ -158,8 +213,8 @@ function JobItem({ job }: { job: Job }) {
       {open && (
         <>
           <ul className="mt-1 max-h-80 divide-y overflow-y-auto">
-            {job.videos.map((video, position) => (
-              <VideoRow key={video.video_id} video={video} number={position + 1} />
+            {job.videos.map((_, position) => (
+              <VideoRow key={position} job={job} position={position} />
             ))}
           </ul>
           <p className="mt-1 text-sm text-muted-foreground">

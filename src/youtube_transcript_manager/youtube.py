@@ -17,11 +17,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import yt_dlp
+from yt_dlp.networking.exceptions import TransportError
 from yt_dlp.utils import DownloadError
 
 from youtube_transcript_manager.adapters import (
     DownloadedVideo,
     DownloadOptions,
+    FailureKind,
     Playlist,
     SingleVideo,
     SubtitleTrack,
@@ -86,7 +88,7 @@ class YtDlpVideoSource:
                 progress.plan(info)
                 info = ydl.process_ie_result(info, download=True)
             except DownloadError as exc:
-                raise VideoSourceError(_reason(exc)) from exc
+                raise video_source_error(exc) from exc
         downloads = info.get("requested_downloads") or [{}]
         file = Path(downloads[0].get("filepath") or "")
         if not file.is_file():
@@ -110,7 +112,7 @@ class YtDlpVideoSource:
             try:
                 info = ydl.extract_info(watch_url(video_id), download=True)
             except DownloadError as exc:
-                raise VideoSourceError(_reason(exc)) from exc
+                raise video_source_error(exc) from exc
         requested = (info.get("requested_subtitles") or {}).get(track.language) or {}
         path = Path(requested.get("filepath") or "")
         if requested.get("ext") != "vtt" or not path.is_file():
@@ -122,7 +124,7 @@ class YtDlpVideoSource:
             try:
                 info: Info = ydl.extract_info(url, download=False)
             except DownloadError as exc:
-                raise VideoSourceError(_reason(exc)) from exc
+                raise video_source_error(exc) from exc
         return info
 
 
@@ -269,7 +271,88 @@ def _translated(formats: list[dict[str, Any]]) -> bool:
 
 _REASON_PREFIX = re.compile(r"^(?:ERROR:\s*)?(?:\[[^\]]+\]\s*)?(?:[\w-]{11}:\s*)?")
 
+_TRY_LATER = "Try again later."
+# yt-dlp's messages (lowercased substrings) and what they mean for the user, first match
+# wins: the bot check also says "sign in", so it comes before the sign-in cases.
+_KNOWN_FAILURES: tuple[tuple[tuple[str, ...], str, FailureKind], ...] = (
+    (
+        ("not a bot",),
+        f"YouTube asked to confirm this is not a bot, as it does after many requests. {_TRY_LATER}",
+        "temporary",
+    ),
+    (
+        ("try again later", "http error 429", "too many requests"),
+        f"YouTube is limiting requests. {_TRY_LATER}",
+        "temporary",
+    ),
+    (("private video",), "This video is private.", "unavailable"),
+    (
+        ("members-only", "channel's members", "channel members"),
+        "This video is for channel members only.",
+        "unavailable",
+    ),
+    (
+        ("confirm your age", "age-restricted", "age restricted", "inappropriate for some users"),
+        "This video is age-restricted, so it needs a signed-in YouTube account.",
+        "unavailable",
+    ),
+    (
+        ("available in your country", "geo restrict", "geo-restrict"),
+        "This video is not available in your country.",
+        "unavailable",
+    ),
+    (
+        ("live event will begin", "premieres in", "premiere will begin"),
+        "This live stream or premiere has not started yet.",
+        "unavailable",
+    ),
+    (
+        ("requires payment", "purchase"),
+        "This video must be bought or rented on YouTube.",
+        "unavailable",
+    ),
+    (
+        ("video unavailable", "video is unavailable", "has been removed", "been terminated"),
+        "This video has been removed or is unavailable.",
+        "unavailable",
+    ),
+)
 
-def _reason(exc: DownloadError) -> str:
-    """yt-dlp's message without its "ERROR: [youtube] <id>:" prefix."""
-    return _REASON_PREFIX.sub("", str(exc)).strip() or "YouTube could not be reached."
+
+def video_source_error(exc: DownloadError) -> VideoSourceError:
+    """yt-dlp's error as a reason for the user, saying whether the video is out of reach
+    (private, members-only, age-restricted, removed, ...) or the problem is temporary."""
+    message = str(exc)
+    lowered = message.lower()
+    for needles, reason, kind in _KNOWN_FAILURES:
+        if any(needle in lowered for needle in needles):
+            return VideoSourceError(reason, kind)
+    if _network_problem(exc):
+        return VideoSourceError(
+            f"Could not reach YouTube (a network problem). {_TRY_LATER}", "temporary"
+        )
+    stripped = _REASON_PREFIX.sub("", message).strip()
+    return VideoSourceError(stripped or f"YouTube could not be reached. {_TRY_LATER}")
+
+
+def _network_problem(exc: BaseException) -> bool:
+    """Whether a network failure is behind `exc`: yt-dlp wraps it as the cause of the
+    extractor's error, which the DownloadError carries."""
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (TransportError, ConnectionError, TimeoutError)):
+            return True
+        exc_info = getattr(current, "exc_info", None)
+        inner = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) > 1 else None
+        cause = getattr(current, "cause", None)
+        pending += [
+            inner if isinstance(inner, BaseException) else None,
+            cause if isinstance(cause, BaseException) else None,
+            current.__cause__,
+        ]
+    return False

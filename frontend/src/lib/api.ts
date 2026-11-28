@@ -96,8 +96,16 @@ export type VideoStatus =
   | 'done'
   | 'failed'
 
+/**
+ * Why a video failed. `unavailable`: the video is out of reach on YouTube (private,
+ * members-only, age-restricted, removed, ...). `temporary`: a network problem or YouTube
+ * limiting requests; retrying later should work. `error`: anything else.
+ */
+export type FailureKind = 'unavailable' | 'temporary' | 'error'
+
 export interface JobVideo {
-  video_id: string
+  /** The YouTube id; null for a video the tool did not download (e.g. added in Finder). */
+  video_id: string | null
   title: string
   collection: string
   status: VideoStatus
@@ -105,12 +113,15 @@ export interface JobVideo {
   progress: number | null
   /** The video's file in its Collection once downloaded. */
   file: string | null
+  /** Why the video failed, for the user. */
   error: string | null
+  failure: FailureKind | null
 }
 
 export interface Job {
   id: number
-  url: string
+  /** The submitted URL; null for a Job the tool started itself (transcribing on startup). */
+  url: string | null
   /** The playlist's title, or the video's for a video submitted on its own. */
   title: string
   collection: string
@@ -141,8 +152,18 @@ export interface VideoChangedEvent {
 /** The server-sent event stream of Job changes (events `snapshot`, `job` and `video`). */
 export const JOB_EVENTS_URL = '/api/events'
 
-export function submitUrl(url: string): Promise<Job> {
-  return request<Job>('/api/jobs', { method: 'POST', body: JSON.stringify({ url }) })
+/** A submission's Job. `notice` is set when it was already active, so no new Job started. */
+export interface SubmittedJob extends Job {
+  notice: string | null
+}
+
+export function submitUrl(url: string): Promise<SubmittedJob> {
+  return request<SubmittedJob>('/api/jobs', { method: 'POST', body: JSON.stringify({ url }) })
+}
+
+/** Work on a failed video again; `position` is its 0-based place in its Job. */
+export function retryVideo(jobId: number, position: number): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/videos/${position}/retry`, { method: 'POST' })
 }
 
 export function getCollections(): Promise<Collection[]> {
@@ -154,8 +175,8 @@ function collectionPath(collection: string): string {
 }
 
 /** Re-run a Linked Collection from its playlist: download what is missing, transcribe what has no Transcript. */
-export function updateCollection(collection: string): Promise<Job> {
-  return request<Job>(`${collectionPath(collection)}/update`, { method: 'POST' })
+export function updateCollection(collection: string): Promise<SubmittedJob> {
+  return request<SubmittedJob>(`${collectionPath(collection)}/update`, { method: 'POST' })
 }
 
 export function getVideos(collection: string): Promise<Video[]> {

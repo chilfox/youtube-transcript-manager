@@ -144,6 +144,8 @@ def test_a_playlist_titled_singles_does_not_land_in_the_singles_collection(
 
 
 def test_a_playlist_does_not_take_over_a_folder_of_the_same_name(harness: Harness) -> None:
+    # Made while the tool runs, so startup does not transcribe it.
+    harness.client  # noqa: B018 (starts the tool)
     mine = harness.collection("Course")
     mine.mkdir(parents=True)
     (mine / "Talk.mp4").write_bytes(b"video")

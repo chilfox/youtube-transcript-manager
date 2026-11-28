@@ -92,8 +92,9 @@ class FakeVideo:
     language: str | None = None
     # The Subtitle tracks YouTube offers, each with its WebVTT text.
     subtitles: dict[SubtitleTrack, str] = field(default_factory=dict)
-    # When set, the download writes a partial file and then fails with this reason.
-    failure: str | None = None
+    # When set, the download writes a partial file and then fails with this reason (a
+    # plain reason fails as an "error").
+    failure: str | VideoSourceError | None = None
     # When set, fetching any Subtitle track fails with this reason.
     subtitle_failure: str | None = None
     # When set, the download reports `held_at` progress, then waits for the gate.
@@ -132,11 +133,13 @@ class FakeVideoSource:
     """Scripted YouTube: videos are registered by id and resolved from their watch URL,
     playlists from their playlist URL or a watch URL carrying `list=`. Downloads write a
     placeholder MP4 (see `Placeholder`) recording what was asked for, and are recorded in
-    `downloaded`."""
+    `downloaded`; resolved URLs are recorded in `resolved`."""
 
     videos: dict[str, FakeVideo] = field(default_factory=dict)
     playlists: dict[str, FakePlaylist] = field(default_factory=dict)
     downloaded: list[str] = field(default_factory=list)
+    # Every URL asked to be resolved, in order.
+    resolved: list[str] = field(default_factory=list)
     in_flight: InFlight = field(default_factory=InFlight)
 
     def add_video(
@@ -146,7 +149,7 @@ class FakeVideoSource:
         *,
         language: str | None = None,
         subtitles: dict[SubtitleTrack, str] | None = None,
-        failure: str | None = None,
+        failure: str | VideoSourceError | None = None,
     ) -> FakeVideo:
         video = FakeVideo(video_id, title, language, dict(subtitles or {}), failure)
         self.videos[video_id] = video
@@ -164,6 +167,7 @@ class FakeVideoSource:
         return playlist
 
     def resolve(self, url: str) -> SingleVideo | Playlist:
+        self.resolved.append(url)
         # Like yt-dlp, a watch URL that carries `list=` resolves to the playlist.
         list_id = next(iter(parse_qs(urlsplit(url).query).get("list", [])), None)
         if list_id in self.playlists:
@@ -213,6 +217,8 @@ class FakeVideoSource:
         self.downloaded.append(video_id)
         if video.failure is not None:
             (work_dir / "video.f136.mp4.part").write_bytes(b"half")
+            if isinstance(video.failure, VideoSourceError):
+                raise video.failure
             raise VideoSourceError(video.failure)
         if video.gate is not None:
             on_progress(video.held_at)
@@ -248,11 +254,13 @@ class FakeVideoSource:
 
 @dataclass
 class FakeTranscriber:
-    """Scripted speech model: every file "says" `segments`, or fails with `failure`.
-    Records which files it was asked to transcribe; `after` runs once it has succeeded."""
+    """Scripted speech model: every file "says" `segments`, or fails with `failure` (or
+    with its reason in `failures`, by file name). Records which files it was asked to
+    transcribe; `after` runs once it has succeeded."""
 
     segments: list[Segment] = field(default_factory=lambda: [Segment(0.0, 2.0, "大家好")])
     failure: str | None = None
+    failures: dict[str, str] = field(default_factory=dict)
     after: Callable[[], None] | None = None
     transcribed: list[Path] = field(default_factory=list)
     in_flight: InFlight = field(default_factory=InFlight)
@@ -274,8 +282,9 @@ class FakeTranscriber:
 
     def _transcribe(self, media: Path) -> list[Segment]:
         self.transcribed.append(media)
-        if self.failure is not None:
-            raise TranscriptionError(self.failure)
+        failure = self.failures.get(media.name, self.failure)
+        if failure is not None:
+            raise TranscriptionError(failure)
         if self.after is not None:
             self.after()
         return list(self.segments)

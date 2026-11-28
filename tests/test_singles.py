@@ -28,6 +28,7 @@ def test_a_submitted_video_is_downloaded_into_singles_named_by_its_title(
             "progress": None,
             "file": "機器學習 第一講.mp4",
             "error": None,
+            "failure": None,
         }
     ]
 
@@ -162,6 +163,7 @@ def test_submitting_a_video_already_in_singles_does_not_download_it_again(
             "progress": None,
             "file": "Lecture.mp4",
             "error": None,
+            "failure": None,
         }
     ]
 
@@ -204,6 +206,7 @@ def test_a_failed_download_leaves_no_video_behind(harness: Harness, client: Test
             "progress": None,
             "file": None,
             "error": "Private video",
+            "failure": "error",
         }
     ]
     assert visible_files(harness.singles) == []
@@ -227,7 +230,7 @@ def test_an_unfinished_download_is_never_listed_as_a_video(
 
 
 def test_a_url_that_resolves_to_nothing_is_rejected(client: TestClient) -> None:
-    response = client.post("/api/jobs", json={"url": "https://www.youtube.com/watch?v=missing"})
+    response = client.post("/api/jobs", json={"url": "https://www.youtube.com/watch?v=missing0000"})
 
     assert response.status_code == 422
     assert "Nothing found" in response.json()["detail"]

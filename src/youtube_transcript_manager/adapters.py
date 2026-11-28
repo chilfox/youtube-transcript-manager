@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 
 def watch_url(video_id: str) -> str:
@@ -89,9 +89,20 @@ class DownloadedVideo:
     details: VideoDetails
 
 
+# Why a video could not be had. unavailable: the video itself is out of reach (private,
+# members-only, age-restricted, removed, blocked in this country), so trying again will not
+# help until that changes on YouTube. temporary: a network problem, or YouTube limiting
+# requests; trying again later should work. error: anything else.
+FailureKind = Literal["unavailable", "temporary", "error"]
+
+
 class VideoSourceError(Exception):
     """The Video source could not do what was asked. `str()` is a reason meant for the
-    user."""
+    user; `kind` says whether trying again could help."""
+
+    def __init__(self, reason: str, kind: FailureKind = "error") -> None:
+        super().__init__(reason)
+        self.kind: FailureKind = kind
 
 
 class VideoSource(Protocol):

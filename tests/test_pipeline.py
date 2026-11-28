@@ -216,23 +216,6 @@ def test_jobs_share_the_transcription_workers(harness: Harness) -> None:
     assert harness.models_loaded == 1
 
 
-def test_a_video_submitted_again_while_in_progress_is_downloaded_once(harness: Harness) -> None:
-    video = harness.video_source.add_video("aaaaaaaaaaa", "Lecture")
-    gate = harness.video_source.hold(video.id)
-    first = harness.start(video.url)
-    harness.wait_for(lambda: harness.statuses(first) == ["downloading"], "the download")
-
-    second = harness.start(video.url)
-
-    assert harness.statuses(second) == ["queued"]
-    gate.open()
-    for job in (first, second):
-        [result] = harness.wait_until_finished(job)["videos"]
-        assert (result["status"], result["file"]) == ("done", "Lecture.mp4")
-    assert harness.video_source.downloaded == ["aaaaaaaaaaa"]
-    assert len(harness.transcriber.transcribed) == 1
-
-
 def test_the_api_lists_every_job_with_its_videos(harness: Harness) -> None:
     first = harness.download("aaaaaaaaaaa", "First")
     second = harness.download("bbbbbbbbbbb", "Second")

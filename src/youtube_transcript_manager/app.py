@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -17,7 +19,12 @@ from pydantic import BaseModel, ConfigDict
 
 from youtube_transcript_manager.adapters import Adapters
 from youtube_transcript_manager.job_board import Change, Job, Snapshot
-from youtube_transcript_manager.jobs import Jobs, UnsupportedSubmissionError
+from youtube_transcript_manager.jobs import (
+    Jobs,
+    NotRetryableError,
+    Submitted,
+    UnsupportedSubmissionError,
+)
 from youtube_transcript_manager.library import (
     CollectionSummary,
     Library,
@@ -34,6 +41,20 @@ from youtube_transcript_manager.settings import (
 
 class Submission(BaseModel):
     url: str
+
+
+@dataclass(frozen=True)
+class SubmittedJob(Job):
+    """A submission's Job. `notice` is set when the URL's Job was already active, so it
+    was returned rather than a new one started."""
+
+    notice: str | None = None
+
+    @classmethod
+    def of(cls, submitted: Submitted) -> SubmittedJob:
+        job = submitted.job
+        values = {f.name: getattr(job, f.name) for f in dataclasses.fields(job)}
+        return cls(**values, notice=submitted.notice)
 
 
 class VideoOut(BaseModel):
@@ -73,6 +94,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        jobs.start()
         yield
         stop(app)
 
@@ -87,13 +109,17 @@ def create_app(
     async def unsupported(_: Request, exc: UnsupportedSubmissionError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
+    @app.exception_handler(NotRetryableError)
+    async def not_retryable(_: Request, exc: NotRetryableError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     @app.exception_handler(NotFoundError)
     async def not_found(_: Request, exc: NotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
 
     @app.post("/api/jobs")
-    def submit(submission: Submission) -> Job:
-        return jobs.submit(submission.url.strip())
+    def submit(submission: Submission) -> SubmittedJob:
+        return SubmittedJob.of(jobs.submit(submission.url))
 
     @app.get("/api/jobs")
     def list_jobs() -> list[Job]:
@@ -105,6 +131,11 @@ def create_app(
         if job is None:
             raise NotFoundError(f"No Job {job_id}")
         return job
+
+    @app.post("/api/jobs/{job_id}/videos/{position}/retry")
+    def retry_video(job_id: int, position: int) -> Job:
+        """Work on a failed video of a Job again; `position` is its 0-based place in it."""
+        return jobs.retry(job_id, position)
 
     @app.get("/api/events", response_class=EventSourceResponse)
     async def job_events() -> AsyncIterator[ServerSentEvent]:
@@ -128,8 +159,8 @@ def create_app(
         return library.collections()
 
     @app.post("/api/collections/{collection}/update")
-    def update_collection(collection: str) -> Job:
-        return jobs.update(collection)
+    def update_collection(collection: str) -> SubmittedJob:
+        return SubmittedJob.of(jobs.update(collection))
 
     @app.get("/api/collections/{collection}/videos")
     def list_videos(collection: str) -> list[VideoOut]:

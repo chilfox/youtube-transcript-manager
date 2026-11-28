@@ -40,6 +40,8 @@ from youtube_transcript_manager.adapters import Playlist, VideoEntry
 SINGLES = "Singles"
 METADATA_FILENAME = ".ytm-collection.json"
 WORK_DIRNAME = ".partial"
+# Ends the hidden name of a file being written atomically.
+_TEMPORARY_SUFFIX = ".tmp"
 VIDEO_SUFFIXES = frozenset({".mp4", ".m4v", ".mov", ".mkv", ".webm"})
 
 # APFS limits a name to 255 bytes (UTF-8, so ~85 CJK characters). Leave room for a
@@ -192,6 +194,14 @@ class Library:
                 return Collection(path, self._lock)
         raise NotFoundError(f"No Collection named {name!r}")
 
+    def discard_leftovers(self) -> None:
+        """Remove what interrupted work left in every Collection: unfinished downloads and
+        half-written files. Only safe while nothing is being downloaded or written."""
+        root = self._root()
+        for path in root.iterdir() if root.is_dir() else ():
+            if path.is_dir() and not path.name.startswith("."):
+                Collection(path, self._lock).discard_leftovers()
+
     def singles(self) -> Collection:
         """The Singles Collection, created if needed."""
         path = self._root() / SINGLES
@@ -281,6 +291,15 @@ class Collection:
         shutil.rmtree(work / video_id, ignore_errors=True)
         with self._lock:
             _remove_if_empty(work)
+
+    def discard_leftovers(self) -> None:
+        """Remove every unfinished download and every half-written file (see
+        `_write_atomically`) left in this Collection."""
+        with self._lock:
+            shutil.rmtree(self._path / WORK_DIRNAME, ignore_errors=True)
+            for path in self._path.iterdir():
+                if _is_temporary(path):
+                    path.unlink(missing_ok=True)
 
     def add(self, entry: VideoEntry, downloaded: Path) -> LibraryVideo:
         """Move a finished download into the Collection under a fresh, collision-free name
@@ -485,7 +504,7 @@ def _write_atomically(target: Path, content: bytes) -> None:
     """Replace `target` with `content` so that readers see the old file or the whole new
     one, never a part. The temporary file is hidden, so it is never listed."""
     hidden = target.name if target.name.startswith(".") else f".{target.name}"
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f"{hidden}.", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f"{hidden}.", suffix=_TEMPORARY_SUFFIX)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(content)
@@ -495,6 +514,11 @@ def _write_atomically(target: Path, content: bytes) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _is_temporary(path: Path) -> bool:
+    """Whether `path` is a file `_write_atomically` was writing when it was interrupted."""
+    return path.name.startswith(".") and path.name.endswith(_TEMPORARY_SUFFIX) and path.is_file()
 
 
 def _remove_if_empty(folder: Path) -> None:

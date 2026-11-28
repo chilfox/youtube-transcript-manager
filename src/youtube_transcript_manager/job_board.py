@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import ClassVar, Literal
 
+from youtube_transcript_manager.adapters import FailureKind
+
 _log = logging.getLogger(__name__)
 
 # queued: waiting for a download slot. downloading: `progress` holds the percentage.
@@ -30,7 +32,8 @@ FINISHED: frozenset[VideoStatus] = frozenset({"done", "failed"})
 
 @dataclass(frozen=True)
 class JobVideo:
-    video_id: str
+    # The YouTube id; None for a video the tool did not download (e.g. added in Finder).
+    video_id: str | None
     title: str
     collection: str
     status: VideoStatus = "queued"
@@ -38,19 +41,26 @@ class JobVideo:
     progress: int | None = None
     # The video's file in its Collection once downloaded.
     file: str | None = None
-    # Why the video failed, for the user.
+    # Why the video failed, for the user, and whether trying again could help.
     error: str | None = None
+    failure: FailureKind | None = None
 
 
 @dataclass(frozen=True)
 class Job:
     id: int
-    url: str
+    # The submitted URL; None for a Job the tool started itself (see `Jobs.start`).
+    url: str | None
     # The playlist's title, or the video's for a video submitted on its own.
     title: str
     collection: str
     submitted_at: datetime
     videos: tuple[JobVideo, ...]
+
+    @property
+    def finished(self) -> bool:
+        """Whether every video is done or failed; until then the Job is active."""
+        return all(video.status in FINISHED for video in self.videos)
 
 
 @dataclass(frozen=True)
@@ -94,7 +104,7 @@ class JobBoard:
         self._next_subscriber = 0
         self._closed = False
 
-    def add(self, url: str, title: str, collection: str, videos: list[JobVideo]) -> Job:
+    def add(self, url: str | None, title: str, collection: str, videos: list[JobVideo]) -> Job:
         """Post a new Job with its videos queued."""
         with self._lock:
             self._last_job_id += 1
@@ -119,17 +129,24 @@ class JobBoard:
         progress: int | None = None,
         file: str | None = None,
         error: str | None = None,
+        failure: FailureKind | None = None,
     ) -> None:
-        """Set one video's status. `progress` and `error` belong to the new status alone;
-        a known `file` is kept unless a new one is given. A finished video stays as it is,
-        and a change that changes nothing is not published."""
+        """Set one video's status. `progress`, `error` and `failure` belong to the new
+        status alone;
+        a known `file` is kept unless a new one is given. A finished video stays as it is
+        (until `reset`), and a change that changes nothing is not published."""
         with self._lock:
             job = self._jobs[job_id]
             current = job.videos[position]
             if current.status in FINISHED:
                 return
             video = dataclasses.replace(
-                current, status=status, progress=progress, file=file or current.file, error=error
+                current,
+                status=status,
+                progress=progress,
+                file=file or current.file,
+                error=error,
+                failure=failure,
             )
             if video == current:
                 return
@@ -137,6 +154,24 @@ class JobBoard:
             videos[position] = video
             self._jobs[job_id] = dataclasses.replace(job, videos=tuple(videos))
             self._publish(VideoChanged(self._next_seq(), job_id, position, video))
+
+    def reset(self, job_id: int, position: int) -> Job | None:
+        """Put a failed video back in the queue, without its failure, so it can be worked
+        on again; returns the Job as it then is. Returns None, changing
+        nothing, if the video has not failed."""
+        with self._lock:
+            job = self._jobs[job_id]
+            current = job.videos[position]
+            if current.status != "failed":
+                return None
+            # A failed video's file is known only if it is in its Collection, so it stays.
+            video = JobVideo(current.video_id, current.title, current.collection, file=current.file)
+            videos = list(job.videos)
+            videos[position] = video
+            job = dataclasses.replace(job, videos=tuple(videos))
+            self._jobs[job_id] = job
+            self._publish(VideoChanged(self._next_seq(), job_id, position, video))
+            return job
 
     def jobs(self) -> list[Job]:
         """Every Job, in submission order."""

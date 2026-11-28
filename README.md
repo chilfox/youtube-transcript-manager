@@ -63,6 +63,23 @@ Each URL you submit (or each **Update**) becomes a Job, listed in the dashboard'
 with every video's status: queued, downloading with its percentage, waiting to transcribe,
 transcribing, done or failed (with the reason). The panel updates live as the work goes on.
 
+Only YouTube video and playlist URLs are accepted (watch, `youtu.be`, Shorts and playlist
+links); anything else, such as a channel or a search, is rejected at once with a message.
+Submitting the URL of a Job that is still running (in any of its forms, or pressing
+**Update** on its Collection) starts nothing new: the dashboard says the Job is already in
+progress.
+
+A video that cannot be downloaded or transcribed fails on its own; the rest of its Job
+carries on. Its reason says whether the video is out of reach (private, members-only,
+age-restricted, removed, not available in your country) or the problem is temporary (a
+network error, or YouTube limiting requests or asking to confirm you are not a bot). Press
+**Retry** next to a failed video to work on it again; a retried video ends up exactly as if
+it had succeeded the first time.
+
+Jobs are not kept across restarts, but nothing is lost: on startup the tool removes what
+interrupted downloads left behind and transcribes every video in the library that has no
+Transcript (including videos added in Finder), one Job per Collection.
+
 Jobs run in the background and share the same workers, first come first served. Up to
 "concurrent downloads" videos download at once, each split across "connections per video"
 connections. As soon as a video is downloaded it moves on to transcription, so later videos

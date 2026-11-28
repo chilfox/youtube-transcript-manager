@@ -39,6 +39,8 @@ def _record(video_id: str, file: str, **fields: Any) -> dict[str, Any]:
 
 
 def test_a_collection_that_remembers_its_playlist_is_listed_as_linked(harness: Harness) -> None:
+    # Written while the tool runs, so startup does not transcribe the videos.
+    harness.client  # noqa: B018 (starts the tool)
     course = harness.default_library_root / "ML 2026"
     _write(
         course,
