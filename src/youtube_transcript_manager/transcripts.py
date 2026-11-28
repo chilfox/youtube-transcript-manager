@@ -1,10 +1,9 @@
 """Transcript builder: turns a downloaded video into the text of its Transcript.
 
-The builder decides where a Transcript comes from and renders it as SubRip (`.srt`): a
-Subtitle track in the video's own language when YouTube subtitles are wanted and one
-exists, otherwise the speech model. It neither reads nor writes the library: it takes a
-media file and returns a plain, picklable `Transcript`, while the Library writes the
-result.
+The builder renders a Transcript as SubRip (`.srt`) from a Subtitle track in the video's
+own language, or from the speech model's segments; the pipeline decides which, and runs
+the speech model on its transcription workers. It neither reads nor writes the library:
+it returns a plain `Transcript`, and the Library writes it.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ import html
 import logging
 import re
 import tempfile
-from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -23,7 +21,6 @@ import opencc
 from youtube_transcript_manager.adapters import (
     Segment,
     SubtitleTrack,
-    Transcriber,
     VideoDetails,
     VideoSource,
     VideoSourceError,
@@ -45,45 +42,29 @@ class Transcript:
 
 
 class TranscriptBuilder:
-    """Builds Transcripts from YouTube Subtitle tracks or with one Transcriber. The
-    Transcriber (which loads the speech model) is created the first time it is needed, then
-    reused."""
+    """Builds Transcripts from YouTube Subtitle tracks (`from_youtube`) or from what the
+    speech model recognised (`from_speech`)."""
 
-    def __init__(
-        self, video_source: VideoSource, transcriber_factory: Callable[[], Transcriber]
-    ) -> None:
+    def __init__(self, video_source: VideoSource) -> None:
         self._video_source = video_source
-        self._transcriber_factory = transcriber_factory
-        self._transcriber: Transcriber | None = None
 
-    def build(
-        self,
-        media: Path,
-        video_id: str,
-        *,
-        use_youtube_subtitles: bool,
-        details: VideoDetails | None = None,
-    ) -> Transcript:
-        """The Transcript of the video `video_id`, downloaded as `media`. With
-        `use_youtube_subtitles`, a Subtitle track in the video's language is used when there
-        is one; `details` saves looking the video up again. Otherwise, or when the track
-        cannot be fetched, the speech model recognises `media`. Raises TranscriptionError."""
-        if use_youtube_subtitles:
-            transcript = self._from_youtube(video_id, details)
-            if transcript is not None:
-                return transcript
-        segments = self._speech_model().transcribe(media)
-        return Transcript(srt=render_srt(_to_taiwanese(segments)), source="speech_model")
-
-    def _from_youtube(self, video_id: str, details: VideoDetails | None) -> Transcript | None:
-        """The Transcript made from the video's Subtitle track in its own language, or None
-        when there is no such track or it cannot be fetched."""
+    def youtube_track(
+        self, video_id: str, details: VideoDetails | None = None
+    ) -> SubtitleTrack | None:
+        """The video's Subtitle track in its own language, or None when there is none or the
+        video cannot be looked up. `details` saves looking the video up again."""
         try:
             if details is None:
                 details = self._video_source.probe(video_id)
-            track = choose_track(details)
-            if track is None:
-                return None
+        except VideoSourceError as exc:
+            _log.warning("No YouTube subtitles for %s, using the speech model: %s", video_id, exc)
+            return None
+        return choose_track(details)
+
+    def from_youtube(self, video_id: str, track: SubtitleTrack) -> Transcript | None:
+        """The Transcript made from `track`, or None when it cannot be fetched or is empty
+        (the speech model is then needed)."""
+        try:
             with tempfile.TemporaryDirectory(prefix="ytm-subtitle-") as work_dir:
                 vtt = self._video_source.fetch_subtitle(video_id, track, Path(work_dir))
                 segments = parse_webvtt(vtt.read_text(encoding="utf-8"))
@@ -96,10 +77,10 @@ class TranscriptBuilder:
             segments = _to_taiwanese(segments)
         return Transcript(srt=render_srt(segments), source="youtube")
 
-    def _speech_model(self) -> Transcriber:
-        if self._transcriber is None:
-            self._transcriber = self._transcriber_factory()
-        return self._transcriber
+    @staticmethod
+    def from_speech(segments: list[Segment]) -> Transcript:
+        """The Transcript of what the speech model recognised."""
+        return Transcript(srt=render_srt(_to_taiwanese(segments)), source="speech_model")
 
 
 # Subtags marking Traditional Chinese, preferred over unmarked and Simplified tracks.

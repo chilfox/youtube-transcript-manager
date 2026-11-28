@@ -66,7 +66,8 @@ const COUNT_FIELDS: { field: CountField; label: string; description: string }[] 
   {
     field: 'transcription_workers',
     label: 'Transcription workers',
-    description: 'How many videos are transcribed at the same time. Each loads its own model.',
+    description:
+      'How many videos are transcribed at the same time. Each worker keeps its own copy of the speech model, about 3 GB of memory.',
   },
 ]
 

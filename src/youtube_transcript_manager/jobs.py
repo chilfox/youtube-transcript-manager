@@ -1,26 +1,48 @@
-"""Jobs: the work triggered by submitting one URL.
+"""Jobs: the work triggered by submitting one URL, run as a pipeline in the background.
 
-For now a Job runs to completion inside `submit`, one video at a time. Each video is
-downloaded into a hidden work folder and only moved into its Collection once complete,
-then given a Transcript unless it already has one. A video already in its Collection is
-not downloaded again, so re-submitting a playlist only fills in what is missing.
+Submitting resolves the URL and posts the Job on the Job board; its videos then flow
+through two stages shared by every Job, first come first served:
+
+- the download stage, at most `concurrent_downloads` at once: download the video into a
+  hidden work folder (split across `connections_per_video` connections) and move it into
+  its Collection once complete, then try a YouTube Subtitle track for its Transcript;
+- the transcription stage, at most `transcription_workers` at once: recognise the speech
+  on a transcription worker, which loads the model once and keeps it.
+
+So a video is transcribed while later ones are still downloading. A video already in its
+Collection is not downloaded again, and one that has a Transcript is not transcribed
+again, so re-submitting a playlist only fills in what is missing. The Settings are read
+as each step starts, so changed values apply to work started afterwards.
+
+A video that is in progress for one Job is never worked on by another at the same time:
+the later Job's video waits, then finds the video (and its Transcript) already there.
 """
 
 from __future__ import annotations
 
+import logging
+import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from functools import partial
+from pathlib import Path
 
 from youtube_transcript_manager.adapters import (
     DownloadOptions,
     Playlist,
-    Transcriber,
     TranscriptionError,
+    TranscriptionWorker,
     VideoDetails,
     VideoEntry,
     VideoSource,
     VideoSourceError,
+)
+from youtube_transcript_manager.job_board import (
+    Job,
+    JobBoard,
+    JobVideo,
+    VideoStatus,
 )
 from youtube_transcript_manager.library import (
     Collection,
@@ -30,43 +52,32 @@ from youtube_transcript_manager.library import (
     NotFoundError,
 )
 from youtube_transcript_manager.settings import Settings
-from youtube_transcript_manager.transcripts import TranscriptBuilder
+from youtube_transcript_manager.stages import Stage
+from youtube_transcript_manager.transcription_workers import TranscriptionWorkers
+from youtube_transcript_manager.transcripts import Transcript, TranscriptBuilder
 
-VideoStatus = Literal["done", "failed"]
+_log = logging.getLogger(__name__)
 
 
 class UnsupportedSubmissionError(Exception):
     """The URL cannot become a Job. `str()` is a message for the user."""
 
 
-@dataclass(frozen=True)
-class JobVideo:
-    video_id: str
-    title: str
-    collection: str
-    status: VideoStatus
-    # The video's file in its Collection once done.
-    file: str | None = None
-    # Why the video failed, for the user.
-    error: str | None = None
+@dataclass(eq=False)
+class _Work:
+    """One video of one Job, on its way through the pipeline."""
 
-    @classmethod
-    def of(
-        cls,
-        entry: VideoEntry,
-        collection: Collection,
-        status: VideoStatus,
-        *,
-        file: str | None = None,
-        error: str | None = None,
-    ) -> JobVideo:
-        return cls(entry.id, entry.title, collection.name, status, file, error)
+    job_id: int
+    position: int
+    collection: Collection
+    entry: VideoEntry
+    # Set (under the Jobs lock) once the video is done or failed.
+    finished: bool = False
 
-
-@dataclass(frozen=True)
-class Job:
-    url: str
-    videos: tuple[JobVideo, ...]
+    @property
+    def key(self) -> tuple[Path, str]:
+        """Identifies the video across Jobs: the same video in the same Collection."""
+        return self.collection.path, self.entry.id
 
 
 class Jobs:
@@ -75,23 +86,35 @@ class Jobs:
         library: Library,
         video_source: VideoSource,
         settings: Callable[[], Settings],
-        transcriber_factory: Callable[[], Transcriber],
+        transcription_worker: Callable[[], TranscriptionWorker],
     ) -> None:
+        self.board = JobBoard()
         self._library = library
         self._video_source = video_source
         self._settings = settings
-        self._transcript_builder = TranscriptBuilder(video_source, transcriber_factory)
+        self._transcripts = TranscriptBuilder(video_source)
+        self._downloads = Stage("download", lambda: settings().concurrent_downloads)
+        self._transcriptions = Stage("transcription", lambda: settings().transcription_workers)
+        self._workers = TranscriptionWorkers(transcription_worker)
+        self._lock = threading.Lock()
+        # Videos in progress, each with the work of later Jobs waiting for it.
+        self._in_progress: dict[tuple[Path, str], deque[_Work]] = {}
 
     def submit(self, url: str) -> Job:
-        """Resolve `url` and download what it points to. Raises UnsupportedSubmissionError."""
+        """Resolve `url` and start bringing in what it points to; returns the Job as
+        posted, its videos queued. Raises UnsupportedSubmissionError."""
         try:
             resolved = self._video_source.resolve(url)
         except VideoSourceError as exc:
             raise UnsupportedSubmissionError(str(exc)) from exc
         if isinstance(resolved, Playlist):
-            return self._fetch_playlist(url, resolved)
-        singles = self._library.singles()
-        return Job(url=url, videos=(self._fetch_into(singles, resolved.video),))
+            try:
+                collection = self._library.linked(resolved)
+            except NewerMetadataError as exc:
+                raise UnsupportedSubmissionError(str(exc)) from exc
+            return self._start(url, resolved.title, collection, _first_occurrences(resolved))
+        entry = resolved.video
+        return self._start(url, entry.title, self._library.singles(), [entry])
 
     def update(self, collection_name: str) -> Job:
         """Re-run a Linked Collection from the playlist it remembers: download the videos
@@ -104,63 +127,151 @@ class Jobs:
             )
         return self.submit(playlist.url)
 
-    def _fetch_playlist(self, url: str, playlist: Playlist) -> Job:
-        """Bring every video of `playlist` into its Linked Collection. Videos already there
-        are only given a missing Transcript."""
-        try:
-            collection = self._library.linked(playlist)
-        except NewerMetadataError as exc:
-            raise UnsupportedSubmissionError(str(exc)) from exc
-        videos = tuple(
-            self._fetch_into(collection, entry) for entry in _first_occurrences(playlist)
+    def settings_changed(self) -> None:
+        """Apply new Settings to work that has not started yet."""
+        self._downloads.wake()
+        self._transcriptions.wake()
+        self._workers.trim(self._settings().transcription_workers)
+
+    def close(self) -> None:
+        """Start no more work and stop the transcription workers."""
+        self._downloads.close()
+        self._transcriptions.close()
+        self._workers.close()
+
+    def _start(
+        self, url: str, title: str, collection: Collection, entries: list[VideoEntry]
+    ) -> Job:
+        job = self.board.add(
+            url,
+            title,
+            collection.name,
+            [JobVideo(entry.id, entry.title, collection.name) for entry in entries],
         )
-        return Job(url=url, videos=videos)
+        for position, entry in enumerate(entries):
+            work = _Work(job.id, position, collection, entry)
+            with self._lock:
+                waiting = self._in_progress.get(work.key)
+                if waiting is not None:
+                    waiting.append(work)
+                    continue
+                self._in_progress[work.key] = deque()
+            self._downloads.submit(partial(self._fetch, work))
+        return job
 
-    def _fetch_into(self, collection: Collection, entry: VideoEntry) -> JobVideo:
-        """Bring one video into `collection` (unless its file is already there), then give it
-        a Transcript (unless it has one)."""
-        video = collection.find(entry.id)
-        details: VideoDetails | None = None
-        if video is None:
-            downloaded = self._download(collection, entry)
-            if isinstance(downloaded, JobVideo):
-                return downloaded
-            video, details = downloaded
-        if not video.has_transcript:
-            try:
-                transcript = self._transcript_builder.build(
-                    video.path,
-                    entry.id,
-                    use_youtube_subtitles=self._settings().use_youtube_subtitles,
-                    details=details,
-                )
-                video = collection.add_transcript(video.file, transcript.srt, transcript.source)
-            except (TranscriptionError, NewerMetadataError, NotFoundError, OSError) as exc:
-                return JobVideo.of(
-                    entry, collection, "failed", file=video.file, error=f"Transcript: {exc}"
-                )
-        return JobVideo.of(entry, collection, "done", file=video.file)
+    def _set(
+        self,
+        work: _Work,
+        status: VideoStatus,
+        *,
+        progress: int | None = None,
+        file: str | None = None,
+    ) -> None:
+        self.board.update(work.job_id, work.position, status, progress=progress, file=file)
 
-    def _download(
-        self, collection: Collection, entry: VideoEntry
-    ) -> tuple[LibraryVideo, VideoDetails] | JobVideo:
-        """Download one video into `collection`, with the details its download revealed
-        (docs/adr/0002); a failed JobVideo if that fails."""
+    def _finish(
+        self, work: _Work, status: VideoStatus, *, file: str | None, error: str | None = None
+    ) -> None:
+        """Mark the video done or failed (once), and let the next Job waiting for the same
+        video have it."""
+        with self._lock:
+            if work.finished:
+                return
+            work.finished = True
+        self.board.update(work.job_id, work.position, status, file=file, error=error)
+        with self._lock:
+            waiting = self._in_progress.pop(work.key)
+            successor = waiting.popleft() if waiting else None
+            if successor is not None:
+                self._in_progress[work.key] = waiting
+        if successor is not None:
+            self._downloads.submit(partial(self._fetch, successor))
+
+    def _fetch(self, work: _Work) -> None:
+        """The download stage: bring the video into its Collection, and give it a Transcript
+        from YouTube if possible; otherwise hand it to the transcription stage."""
+        try:
+            video = work.collection.find(work.entry.id)
+            details: VideoDetails | None = None
+            if video is None:
+                downloaded = self._download(work)
+                if downloaded is None:
+                    return
+                video, details = downloaded
+            if video.has_transcript:
+                self._finish(work, "done", file=video.file)
+                return
+            track = None
+            if self._settings().use_youtube_subtitles:
+                track = self._transcripts.youtube_track(work.entry.id, details)
+            if track is not None:
+                self._set(work, "transcribing", file=video.file)
+                transcript = self._transcripts.from_youtube(work.entry.id, track)
+                if transcript is not None:
+                    self._save(work, video, transcript)
+                    return
+            self._set(work, "downloaded", file=video.file)
+            self._transcriptions.submit(partial(self._transcribe, work, video))
+        except Exception as exc:
+            self._fail_unexpectedly(work, exc)
+
+    def _download(self, work: _Work) -> tuple[LibraryVideo, VideoDetails] | None:
+        """Download the video into its Collection, with the details its download revealed
+        (docs/adr/0002); None once it is marked failed."""
         settings = self._settings()
         options = DownloadOptions(
             max_height=settings.max_resolution, connections=settings.connections_per_video
         )
+        collection, entry = work.collection, work.entry
+        self._set(work, "downloading", progress=0)
+        reported = 0
+
+        def on_progress(fraction: float) -> None:
+            nonlocal reported
+            percent = max(0, min(100, int(fraction * 100)))
+            if percent > reported:
+                reported = percent
+                self._set(work, "downloading", progress=percent)
+
         try:
             work_dir = collection.work_dir(entry.id)
-            downloaded = self._video_source.download(entry.id, work_dir, options, _ignore)
+            downloaded = self._video_source.download(entry.id, work_dir, options, on_progress)
             video = collection.add(entry, downloaded.file)
         except (VideoSourceError, NewerMetadataError) as exc:
             collection.discard_work(entry.id)
-            return JobVideo.of(entry, collection, "failed", error=str(exc))
+            self._finish(work, "failed", file=None, error=str(exc))
+            return None
         except BaseException:
             collection.discard_work(entry.id)
             raise
         return video, downloaded.details
+
+    def _transcribe(self, work: _Work, video: LibraryVideo) -> None:
+        """The transcription stage: recognise the video's speech on a transcription worker."""
+        try:
+            self._set(work, "transcribing", file=video.file)
+            try:
+                segments = self._workers.transcribe(
+                    video.path, self._settings().transcription_workers
+                )
+            except TranscriptionError as exc:
+                self._finish(work, "failed", file=video.file, error=f"Transcript: {exc}")
+                return
+            self._save(work, video, self._transcripts.from_speech(segments))
+        except Exception as exc:
+            self._fail_unexpectedly(work, exc)
+
+    def _save(self, work: _Work, video: LibraryVideo, transcript: Transcript) -> None:
+        try:
+            saved = work.collection.add_transcript(video.file, transcript.srt, transcript.source)
+        except (NewerMetadataError, NotFoundError, OSError) as exc:
+            self._finish(work, "failed", file=video.file, error=f"Transcript: {exc}")
+            return
+        self._finish(work, "done", file=saved.file)
+
+    def _fail_unexpectedly(self, work: _Work, exc: Exception) -> None:
+        _log.exception("Unexpected error while working on %s", work.entry.id)
+        self._finish(work, "failed", file=None, error=f"Unexpected error: {exc}")
 
 
 def _first_occurrences(playlist: Playlist) -> list[VideoEntry]:
@@ -172,7 +283,3 @@ def _first_occurrences(playlist: Playlist) -> list[VideoEntry]:
             seen.add(entry.id)
             entries.append(entry)
     return entries
-
-
-def _ignore(_: float) -> None:
-    """Progress is not reported until Jobs run in the background."""

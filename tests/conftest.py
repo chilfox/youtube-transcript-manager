@@ -3,18 +3,28 @@ folder and library root, with fake adapters injected."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import httpx2
 import pytest
+import uvicorn
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tests.fakes import FakeTranscriber, FakeVideoSource, RecordingOpener
 from youtube_transcript_manager.adapters import Adapters
 from youtube_transcript_manager.app import create_app
+from youtube_transcript_manager.transcription_workers import InProcessWorker
+
+# How long a test waits for the background pipeline before it fails.
+WAIT_SECONDS = 10.0
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -45,17 +55,33 @@ class Harness:
     video_source: FakeVideoSource = field(default_factory=FakeVideoSource)
     transcriber: FakeTranscriber = field(default_factory=FakeTranscriber)
     opener: RecordingOpener = field(default_factory=RecordingOpener)
-    _client: TestClient | None = None
+    # Serve over real HTTP on a free local port (for streams and the browser) rather than
+    # in-process.
+    live: bool = False
+    # How many times a transcription worker loaded the speech model.
+    models_loaded: int = 0
+    # The running app, once started.
+    app: FastAPI | None = None
+    _client: httpx2.Client | None = None
+    _server: LiveServer | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def settings_path(self) -> Path:
         return self.project_dir / "settings.json"
 
     @property
-    def client(self) -> TestClient:
+    def client(self) -> httpx2.Client:
         if self._client is None:
             self._client = self._start()
         return self._client
+
+    @property
+    def base_url(self) -> str:
+        """Where the live instance is served."""
+        self.client  # noqa: B018 (starts the instance)
+        assert self._server is not None, "only a live Harness has a URL"
+        return self._server.url
 
     @property
     def singles(self) -> Path:
@@ -63,11 +89,41 @@ class Harness:
         return self.default_library_root / "Singles"
 
     def submit(self, url: str) -> dict[str, Any]:
-        """Submit a URL as a Job and return the Job as the API reports it."""
+        """Submit a URL as a Job, wait for it to finish and return the finished Job as the
+        API reports it."""
+        return self.wait_until_finished(self.start(url))
+
+    def start(self, url: str) -> dict[str, Any]:
+        """Submit a URL as a Job and return the Job as posted, without waiting for it."""
         response = self.client.post("/api/jobs", json={"url": url})
         assert response.status_code == 200, response.text
         job: dict[str, Any] = response.json()
         return job
+
+    def job(self, job_id: int) -> dict[str, Any]:
+        response = self.client.get(f"/api/jobs/{job_id}")
+        assert response.status_code == 200, response.text
+        job: dict[str, Any] = response.json()
+        return job
+
+    def statuses(self, job: dict[str, Any]) -> list[str]:
+        """The current status of each video of `job`."""
+        return [video["status"] for video in self.job(job["id"])["videos"]]
+
+    def wait_for(self, condition: Callable[[], object], what: str) -> None:
+        """Wait until `condition()` holds, failing the test after `WAIT_SECONDS`."""
+        deadline = time.monotonic() + WAIT_SECONDS
+        while not condition():
+            if time.monotonic() > deadline:
+                pytest.fail(f"Timed out waiting for {what}")
+            time.sleep(0.005)
+
+    def wait_until_finished(self, job: dict[str, Any]) -> dict[str, Any]:
+        self.wait_for(
+            lambda: all(s in ("done", "failed") for s in self.statuses(job)),
+            f"Job {job['id']} to finish",
+        )
+        return self.job(job["id"])
 
     def download(self, video_id: str, title: str) -> dict[str, Any]:
         """Register a video with the fake Video source and submit its URL."""
@@ -78,11 +134,11 @@ class Harness:
         return self.default_library_root / name
 
     def update(self, collection: str) -> dict[str, Any]:
-        """Press Update on a Collection and return the Job it started."""
+        """Press Update on a Collection and return the Job it started, once finished."""
         response = self.client.post(f"/api/collections/{quote(collection, safe='')}/update")
         assert response.status_code == 200, response.text
         job: dict[str, Any] = response.json()
-        return job
+        return self.wait_until_finished(job)
 
     def videos(self, collection: str) -> list[dict[str, Any]]:
         response = self.client.get(f"/api/collections/{quote(collection, safe='')}/videos")
@@ -100,7 +156,7 @@ class Harness:
         response = self.client.put("/api/settings", json={**settings, **changes})
         assert response.status_code == 200, response.text
 
-    def restart(self) -> TestClient:
+    def restart(self) -> httpx2.Client:
         """Stop the current instance (if any) and start a fresh one on the same folders."""
         self.stop()
         return self.client
@@ -109,21 +165,58 @@ class Harness:
         if self._client is not None:
             self._client.__exit__(None, None, None)
             self._client = None
+        if self._server is not None:
+            self._server.stop()
+            self._server = None
 
-    def _start(self) -> TestClient:
+    def _load_model(self) -> FakeTranscriber:
+        with self._lock:
+            self.models_loaded += 1
+        return self.transcriber
+
+    def _start(self) -> httpx2.Client:
         app = create_app(
             settings_path=self.settings_path,
             adapters=Adapters(
                 video_source=self.video_source,
-                transcriber_factory=lambda: self.transcriber,
+                transcription_worker=lambda: InProcessWorker(self._load_model),
                 opener=self.opener,
             ),
             default_library_root=self.default_library_root,
             static_dir=self.static_dir,
         )
+        self.app = app
+        if self.live:
+            self._server = LiveServer(app)
+            return httpx2.Client(base_url=self._server.url, timeout=WAIT_SECONDS)
         client = TestClient(app)
         client.__enter__()
         return client
+
+
+class LiveServer:
+    """Serves an app with uvicorn on a free local port, on a background thread."""
+
+    def __init__(self, app: FastAPI) -> None:
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._socket.bind(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self._socket.getsockname()[1]}"
+        config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=1)
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(
+            target=self._server.run, kwargs={"sockets": [self._socket]}, daemon=True
+        )
+        self._thread.start()
+        deadline = time.monotonic() + WAIT_SECONDS
+        while not self._server.started:
+            if time.monotonic() > deadline or not self._thread.is_alive():
+                raise RuntimeError("The live server did not start")
+            time.sleep(0.01)
+
+    def stop(self) -> None:
+        self._server.should_exit = True
+        self._thread.join(WAIT_SECONDS)
+        self._socket.close()
 
 
 @pytest.fixture
@@ -137,7 +230,19 @@ def harness(tmp_path: Path) -> Iterator[Harness]:
 
 @pytest.fixture
 def client(harness: Harness) -> TestClient:
-    return harness.client
+    client = harness.client
+    assert isinstance(client, TestClient)
+    return client
+
+
+@pytest.fixture
+def live(tmp_path: Path) -> Iterator[Harness]:
+    """A Harness served over real HTTP."""
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    h = Harness(project_dir=project_dir, default_library_root=tmp_path / "library", live=True)
+    yield h
+    h.stop()
 
 
 def visible_files(folder: Path) -> list[str]:

@@ -234,6 +234,10 @@ class Collection:
     def name(self) -> str:
         return self._path.name
 
+    @property
+    def path(self) -> Path:
+        return self._path
+
     def summary(self) -> CollectionSummary:
         return CollectionSummary(self.name, self._kind(), len(self._video_files()))
 
@@ -266,14 +270,17 @@ class Collection:
         self._load().check_writable()
         work = self._path / WORK_DIRNAME / video_id
         shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(parents=True)
+        # Locked: another download finishing may be removing the shared hidden folder.
+        with self._lock:
+            work.mkdir(parents=True)
         return work
 
     def discard_work(self, video_id: str) -> None:
         """Remove what an unfinished download of `video_id` left behind."""
         work = self._path / WORK_DIRNAME
         shutil.rmtree(work / video_id, ignore_errors=True)
-        _remove_if_empty(work)
+        with self._lock:
+            _remove_if_empty(work)
 
     def add(self, entry: VideoEntry, downloaded: Path) -> LibraryVideo:
         """Move a finished download into the Collection under a fresh, collision-free name

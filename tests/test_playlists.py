@@ -58,7 +58,8 @@ def test_the_collection_metadata_records_the_playlist_and_each_video(harness: Ha
     }
     assert [
         (r["id"], r["index"], r["title"], r["file"], r["transcript_source"])
-        for r in metadata["videos"]
+        # Recorded as each finishes, which with concurrent downloads is in no fixed order.
+        for r in sorted(metadata["videos"], key=lambda r: r["index"])
     ] == [
         ("aaaaaaaaaaa", 1, "Intro: why ML", "001 - Intro： why ML.mp4", "speech_model"),
         ("bbbbbbbbbbb", 2, "Regression", "002 - Regression.mp4", "speech_model"),
@@ -107,7 +108,8 @@ def test_a_video_listed_twice_in_a_playlist_yields_one_file_at_its_first_positio
         "004 - Trees.mp4",
     ]
     assert [v["video_id"] for v in job["videos"]] == ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
-    assert harness.video_source.downloaded == ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
+    # Each video once; downloads run concurrently, so in no particular order.
+    assert sorted(harness.video_source.downloaded) == ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
 
 
 def test_positions_beyond_999_keep_all_their_digits(harness: Harness) -> None:
@@ -226,7 +228,7 @@ def test_update_reruns_a_linked_collection_from_its_playlist(harness: Harness) -
     assert job["url"] == "https://www.youtube.com/playlist?list=PL123"
     assert [v["video_id"] for v in job["videos"]] == ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
     assert harness.video_source.downloaded == ["ccccccccccc"]
-    assert harness.transcriber.transcribed == [
+    assert sorted(harness.transcriber.transcribed) == [
         course / "001 - Intro： why ML.mp4",
         course / "003 - Trees.mp4",
     ]

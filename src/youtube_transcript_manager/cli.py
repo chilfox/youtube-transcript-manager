@@ -7,27 +7,49 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
 
 import uvicorn
 
 from youtube_transcript_manager.adapters import Adapters, MacOpener
-from youtube_transcript_manager.app import create_app
+from youtube_transcript_manager.app import create_app, end_job_streams
 from youtube_transcript_manager.settings import SettingsDocumentError
 from youtube_transcript_manager.speech import BreezeTranscriber
+from youtube_transcript_manager.transcription_workers import ProcessWorker
 from youtube_transcript_manager.youtube import YtDlpVideoSource
 
 HOST = "127.0.0.1"
 PORT = 8765
 SETTINGS_FILENAME = "settings.json"
+# Seconds a stopping server waits for open requests.
+SHUTDOWN_GRACE = 2
 
 
 def production_adapters() -> Adapters:
     return Adapters(
         video_source=YtDlpVideoSource(),
-        transcriber_factory=BreezeTranscriber,
+        # Each worker is a process of its own that loads the model once (see
+        # transcription_workers), so the server never decodes speech itself.
+        transcription_worker=lambda: ProcessWorker(BreezeTranscriber),
         opener=MacOpener(),
     )
+
+
+class _Server(uvicorn.Server):
+    """A uvicorn server that ends the dashboard's live Job streams when asked to stop:
+    they never end by themselves, so uvicorn would otherwise wait for them."""
+
+    def __init__(self, config: uvicorn.Config, on_exit: Callable[[], None]) -> None:
+        super().__init__(config)
+        self._on_exit = on_exit
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        # On a thread of its own: the signal handler may have interrupted code that holds
+        # the lock ending the streams needs.
+        threading.Thread(target=self._on_exit, daemon=True).start()
+        super().handle_exit(sig, frame)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -76,7 +98,10 @@ def main(argv: list[str] | None = None) -> None:
     except SettingsDocumentError as exc:
         sys.exit(str(exc))
 
-    server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT))
+    server = _Server(
+        uvicorn.Config(app, host=HOST, port=PORT, timeout_graceful_shutdown=SHUTDOWN_GRACE),
+        on_exit=lambda: end_job_streams(app),
+    )
     url = f"http://{HOST}:{PORT}/"
     if not args.no_browser:
         _open_browser_when_ready(server, url)

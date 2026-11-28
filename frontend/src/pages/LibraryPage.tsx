@@ -1,52 +1,18 @@
 import { ChevronRight, RefreshCw } from 'lucide-react'
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { JobsPanel } from '@/components/JobsPanel'
 import { Input } from '@/components/ui/input'
-import {
-  getCollections,
-  submitUrl,
-  updateCollection,
-  type Collection,
-  type Job,
-} from '@/lib/api'
+import { getCollections, submitUrl, updateCollection, type Collection } from '@/lib/api'
+import { useJobs } from '@/lib/jobs'
 import { useRefreshing } from '@/lib/useRefreshing'
 
 function countLabel(count: number): string {
   return count === 1 ? '1 video' : `${count} videos`
-}
-
-/** Tell the user how a Job went: per video for a few, as a summary for a playlist. */
-function reportJob(job: Job) {
-  const failed = job.videos.filter((video) => video.status === 'failed')
-  if (job.videos.length === 0) {
-    toast.info('There are no videos to download.')
-    return
-  }
-  if (job.videos.length <= 3) {
-    for (const video of job.videos) {
-      if (video.status === 'done') {
-        toast.success(`“${video.title}” is in ${video.collection}`)
-      } else {
-        toast.error(`“${video.title}” failed: ${video.error ?? 'unknown error'}`)
-      }
-    }
-    return
-  }
-  const collection = job.videos[0].collection
-  const done = job.videos.length - failed.length
-  if (failed.length === 0) {
-    toast.success(`${countLabel(done)} in ${collection}`)
-  } else {
-    toast.error(`${countLabel(done)} in ${collection}; ${failed.length} failed`, {
-      description: failed
-        .map((video) => `“${video.title}”: ${video.error ?? 'unknown error'}`)
-        .join('\n'),
-    })
-  }
 }
 
 function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
@@ -58,9 +24,9 @@ function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
     if (!url.trim()) return
     setWorking(true)
     try {
-      const job = await submitUrl(url)
-      reportJob(job)
-      if (job.videos.every((video) => video.status === 'done')) setUrl('')
+      await submitUrl(url)
+      // The Job now shows in the Jobs panel.
+      setUrl('')
       onSubmitted()
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error))
@@ -89,7 +55,7 @@ function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
             onChange={(event) => setUrl(event.target.value)}
           />
           <Button type="submit" disabled={working || !url.trim()}>
-            {working ? 'Downloading…' : 'Download'}
+            {working ? 'Adding…' : 'Download'}
           </Button>
         </form>
       </CardContent>
@@ -104,7 +70,7 @@ function UpdateButton({ collection, onUpdated }: { collection: string; onUpdated
   async function update() {
     setWorking(true)
     try {
-      reportJob(await updateCollection(collection))
+      await updateCollection(collection)
       onUpdated()
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error))
@@ -166,10 +132,16 @@ function CollectionList({
 
 export function LibraryPage() {
   const [collections, reload] = useRefreshing(getCollections)
+  const { libraryChanges } = useJobs()
+  // Jobs add Collections and videos.
+  useEffect(() => {
+    if (libraryChanges > 0) reload()
+  }, [libraryChanges, reload])
 
   return (
     <div className="flex flex-col gap-6">
       <SubmitCard onSubmitted={reload} />
+      <JobsPanel />
       <Card className="w-full">
         <CardHeader>
           <CardTitle>Library</CardTitle>

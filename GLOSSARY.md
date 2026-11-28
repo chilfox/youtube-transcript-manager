@@ -45,3 +45,7 @@ _Avoid_: Transcript, caption, subtitle file
 **Job**:
 The work triggered by submitting one URL: resolving it to videos, then downloading and transcribing each of them.
 _Avoid_: Task, request, download
+
+**Transcription worker**:
+A process that runs the speech model, loading it once and reusing it for one video after another. The Settings say how many run at once.
+_Avoid_: Transcriber (the speech model itself), thread

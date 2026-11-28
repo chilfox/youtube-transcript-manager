@@ -149,6 +149,25 @@ class Transcriber(Protocol):
         ...
 
 
+class TranscriptionWorker(Protocol):
+    """One transcription worker: it creates its Transcriber (loading the speech model) once,
+    the first time it is asked, and reuses it for every later file. A worker is used by one
+    thread at a time."""
+
+    def transcribe(self, media: Path) -> list[Segment]:
+        """As `Transcriber.transcribe`. Raises TranscriptionError, or WorkerStoppedError
+        when the worker itself is gone and must not be used again."""
+        ...
+
+    def close(self) -> None:
+        """Stop the worker, abandoning a transcription in progress."""
+        ...
+
+
+class WorkerStoppedError(TranscriptionError):
+    """The transcription worker stopped (crashed or was closed) and cannot be used again."""
+
+
 class Opener(Protocol):
     """Opens a file with the operating system's default application."""
 
@@ -158,9 +177,9 @@ class Opener(Protocol):
 @dataclass(frozen=True)
 class Adapters:
     video_source: VideoSource
-    # A factory, not an instance: each transcription worker creates its own
-    # Transcriber once and reuses it, so the model is loaded once per worker.
-    transcriber_factory: Callable[[], Transcriber]
+    # Starts one transcription worker. The pipeline starts as many as the Settings allow
+    # and keeps them for later files, so the model is loaded once per worker.
+    transcription_worker: Callable[[], TranscriptionWorker]
     opener: Opener
 
 

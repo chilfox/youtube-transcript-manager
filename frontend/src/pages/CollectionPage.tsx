@@ -1,10 +1,11 @@
 import { Captions, CaptionsOff, ChevronLeft, Play } from 'lucide-react'
-import { useCallback } from 'react'
+import { useCallback, useEffect } from 'react'
 import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { getVideos, openVideo, type TranscriptSource, type Video } from '@/lib/api'
+import { useJobs } from '@/lib/jobs'
 import { useRefreshing } from '@/lib/useRefreshing'
 
 const ADDED = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -85,7 +86,12 @@ function VideoList({ collection, videos }: { collection: string; videos: Video[]
 export function CollectionPage() {
   const { name = '' } = useParams()
   const load = useCallback(() => getVideos(name), [name])
-  const [videos] = useRefreshing(load)
+  const [videos, reload] = useRefreshing(load)
+  const { libraryChanges } = useJobs()
+  // Videos appear here as Jobs bring them in.
+  useEffect(() => {
+    if (libraryChanges > 0) reload()
+  }, [libraryChanges, reload])
 
   return (
     <div className="flex flex-col gap-4">

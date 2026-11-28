@@ -57,6 +57,20 @@ transcribes those without a Transcript. Each Collection keeps its metadata in a 
 `.ytm-collection.json` (see `docs/adr/0004-collection-metadata-format.md`); unfinished downloads live in a hidden `.partial` folder and only appear
 once complete. Videos and Collections you add or remove in Finder show up in the dashboard.
 
+## Jobs
+
+Each URL you submit (or each **Update**) becomes a Job, listed in the dashboard's Jobs panel
+with every video's status: queued, downloading with its percentage, waiting to transcribe,
+transcribing, done or failed (with the reason). The panel updates live as the work goes on.
+
+Jobs run in the background and share the same workers, first come first served. Up to
+"concurrent downloads" videos download at once, each split across "connections per video"
+connections. As soon as a video is downloaded it moves on to transcription, so later videos
+keep downloading meanwhile. Up to "transcription workers" videos are transcribed at once; each
+worker is a separate process that loads the speech model (about 3 GB of memory) once and keeps
+it for the next video, so raise this only if you have the memory. Changed settings apply to
+work that starts afterwards; nothing needs a restart.
+
 ## Transcripts
 
 After a video is downloaded, its speech is recognised locally with
@@ -91,7 +105,10 @@ uv lock --upgrade-package yt-dlp --upgrade-package yt-dlp-ejs && uv sync
 ## Development
 
 ```sh
-uv run pytest                 # backend tests (HTTP API in-process, fake adapters)
+uv run playwright install chromium   # once: the browser for the dashboard smoke test
+
+uv run pytest                 # backend tests (HTTP API with fake adapters) and a browser
+                              # smoke test of the built dashboard (skipped if not built)
 uv run pytest --integration   # also run opt-in tests against real yt-dlp / mlx-whisper
 uv run ruff check . && uv run ruff format --check .
 uv run mypy

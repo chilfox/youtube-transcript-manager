@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from youtube_transcript_manager.speech import BreezeTranscriber
+from youtube_transcript_manager.transcription_workers import ProcessWorker, TranscriptionWorkers
 from youtube_transcript_manager.transcripts import TranscriptBuilder
-from youtube_transcript_manager.youtube import YtDlpVideoSource
 
 pytestmark = pytest.mark.integration
 
@@ -29,11 +32,33 @@ def test_the_real_transcriber_writes_a_traditional_chinese_transcript(tmp_path: 
     clip = tmp_path / "clip.aiff"
     subprocess.run([say, "-v", "Meijia", "-o", str(clip), SPOKEN], check=True)
 
-    builder = TranscriptBuilder(YtDlpVideoSource(), BreezeTranscriber)
-    transcript = builder.build(clip, "clip", use_youtube_subtitles=False)
+    # As in production: the model runs in a worker process of its own, waited for on a
+    # thread of the server's process, which meanwhile keeps running promptly.
+    workers = TranscriptionWorkers(lambda: ProcessWorker(BreezeTranscriber))
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            pending = pool.submit(workers.transcribe, clip, 1)
+            longest_stall = _longest_stall_until(pending.done)
+            transcript = TranscriptBuilder.from_speech(pending.result())
+        finally:
+            workers.close()
+
+    assert longest_stall < 0.1
 
     first_cue = transcript.srt.splitlines()[:3]
     assert first_cue[0] == "1"
     assert first_cue[1].startswith("00:00:00,")
     assert "機器學習" in transcript.srt
     assert transcript.source == "speech_model"
+
+
+def _longest_stall_until(done: Callable[[], bool]) -> float:
+    """Tick every 10 ms until `done()`, returning the longest gap between ticks."""
+    longest = 0.0
+    last = time.monotonic()
+    while not done():
+        time.sleep(0.01)
+        now = time.monotonic()
+        longest = max(longest, now - last - 0.01)
+        last = now
+    return longest

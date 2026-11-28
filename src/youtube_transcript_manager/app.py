@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, ConfigDict
 
 from youtube_transcript_manager.adapters import Adapters
-from youtube_transcript_manager.jobs import Job, Jobs, UnsupportedSubmissionError
+from youtube_transcript_manager.job_board import Change, Job, JobAdded, JobBoard, Snapshot
+from youtube_transcript_manager.jobs import Jobs, UnsupportedSubmissionError
 from youtube_transcript_manager.library import (
     CollectionSummary,
     Library,
@@ -62,9 +68,16 @@ def create_app(
     `static_dir`, when given, is the built dashboard served at `/`.
     """
     store = SettingsStore(settings_path, default_library_root=default_library_root)
-    app = FastAPI(title="YouTube Transcript Manager")
     library = Library(lambda: Path(store.get().library_root))
-    jobs = Jobs(library, adapters.video_source, store.get, adapters.transcriber_factory)
+    jobs = Jobs(library, adapters.video_source, store.get, adapters.transcription_worker)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        jobs.close()
+
+    app = FastAPI(title="YouTube Transcript Manager", lifespan=lifespan)
+    app.state.job_board = jobs.board
 
     @app.exception_handler(InvalidSettingsError)
     async def invalid_settings(_: Request, exc: InvalidSettingsError) -> JSONResponse:
@@ -81,6 +94,34 @@ def create_app(
     @app.post("/api/jobs")
     def submit(submission: Submission) -> Job:
         return jobs.submit(submission.url.strip())
+
+    @app.get("/api/jobs")
+    def list_jobs() -> list[Job]:
+        return jobs.board.jobs()
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: int) -> Job:
+        job = jobs.board.job(job_id)
+        if job is None:
+            raise NotFoundError(f"No Job {job_id}")
+        return job
+
+    @app.get("/api/events", response_class=EventSourceResponse)
+    async def job_events() -> AsyncIterator[ServerSentEvent]:
+        """Every Job as a `snapshot` event, then each change to them as a `job` (a new Job)
+        or `video` (a video's new state) event, in order. Event ids count the changes: the
+        snapshot's is the last change it includes."""
+        loop = asyncio.get_running_loop()
+        changes: asyncio.Queue[Change | None] = asyncio.Queue()
+        snapshot, unsubscribe = jobs.board.subscribe(
+            lambda change: loop.call_soon_threadsafe(changes.put_nowait, change)
+        )
+        try:
+            yield _event(snapshot)
+            while (change := await changes.get()) is not None:
+                yield _event(change)
+        finally:
+            unsubscribe()
 
     @app.get("/api/collections")
     def list_collections() -> list[CollectionSummary]:
@@ -106,12 +147,32 @@ def create_app(
 
     @app.put("/api/settings")
     def update_settings(submitted: Annotated[dict[str, Any], Body()]) -> Settings:
-        return store.update(submitted)
+        settings = store.update(submitted)
+        jobs.settings_changed()
+        return settings
 
     if static_dir is not None:
         _serve_dashboard(app, static_dir)
 
     return app
+
+
+def end_job_streams(app: FastAPI) -> None:
+    """End every open Job stream (`/api/events`), so a stopping server need not wait for
+    them: they never end by themselves."""
+    board: JobBoard = app.state.job_board
+    board.close()
+
+
+def _event(item: Snapshot | Change) -> ServerSentEvent:
+    kind = (
+        "snapshot"
+        if isinstance(item, Snapshot)
+        else "job"
+        if isinstance(item, JobAdded)
+        else "video"
+    )
+    return ServerSentEvent(event=kind, id=str(item.seq), data=jsonable_encoder(item))
 
 
 def _serve_dashboard(app: FastAPI, static_dir: Path) -> None:

@@ -1,13 +1,18 @@
 """Fake adapters injected at the adapter boundary.
 
 They grow (playlists, subtitle tracks, delays, transcription failures) as the behaviours
-that need them arrive.
+that need them arrive. Downloads and transcriptions can be held mid-way by a `Gate`, so
+tests can observe the pipeline while work is in flight; both fakes count how many calls
+are in flight at once.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import os
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -26,6 +31,43 @@ from youtube_transcript_manager.adapters import (
     playlist_url,
     watch_url,
 )
+
+# How long held work waits for its gate before giving up, so a broken test cannot hang.
+GATE_TIMEOUT = 10.0
+
+
+class Gate:
+    """Holds work until opened."""
+
+    def __init__(self) -> None:
+        self._opened = threading.Event()
+
+    def open(self) -> None:
+        self._opened.set()
+
+    def pass_through(self) -> None:
+        if not self._opened.wait(GATE_TIMEOUT):
+            raise TimeoutError("the test never opened this gate")
+
+
+class InFlight:
+    """Counts calls in progress, and the most there ever were at once."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.now = 0
+        self.most = 0
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        with self._lock:
+            self.now += 1
+            self.most = max(self.most, self.now)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self.now -= 1
 
 
 @dataclass(frozen=True)
@@ -52,6 +94,9 @@ class FakeVideo:
     failure: str | None = None
     # When set, fetching any Subtitle track fails with this reason.
     subtitle_failure: str | None = None
+    # When set, the download reports `held_at` progress, then waits for the gate.
+    gate: Gate | None = None
+    held_at: float = 0.25
 
     @property
     def url(self) -> str:
@@ -88,6 +133,7 @@ class FakeVideoSource:
     videos: dict[str, FakeVideo] = field(default_factory=dict)
     playlists: dict[str, FakePlaylist] = field(default_factory=dict)
     downloaded: list[str] = field(default_factory=list)
+    in_flight: InFlight = field(default_factory=InFlight)
 
     def add_video(
         self,
@@ -143,11 +189,30 @@ class FakeVideoSource:
         options: DownloadOptions,
         on_progress: Callable[[float], None],
     ) -> DownloadedVideo:
+        with self.in_flight.track():
+            return self._download(video_id, work_dir, options, on_progress)
+
+    def hold(self, video_id: str) -> Gate:
+        """Make the download of `video_id` wait part-way until the returned gate opens."""
+        gate = Gate()
+        self.videos[video_id].gate = gate
+        return gate
+
+    def _download(
+        self,
+        video_id: str,
+        work_dir: Path,
+        options: DownloadOptions,
+        on_progress: Callable[[float], None],
+    ) -> DownloadedVideo:
         video = self._video(video_id)
         self.downloaded.append(video_id)
         if video.failure is not None:
             (work_dir / "video.f136.mp4.part").write_bytes(b"half")
             raise VideoSourceError(video.failure)
+        if video.gate is not None:
+            on_progress(video.held_at)
+            video.gate.pass_through()
         on_progress(0.5)
         file = work_dir / "video.mp4"
         placeholder = Placeholder(video_id, options.max_height, options.connections)
@@ -183,8 +248,24 @@ class FakeTranscriber:
     failure: str | None = None
     after: Callable[[], None] | None = None
     transcribed: list[Path] = field(default_factory=list)
+    in_flight: InFlight = field(default_factory=InFlight)
+    # Files whose transcription waits for a gate, by file name.
+    gates: dict[str, Gate] = field(default_factory=dict)
+
+    def hold(self, file_name: str) -> Gate:
+        """Make the transcription of the file `file_name` wait until the gate opens."""
+        gate = Gate()
+        self.gates[file_name] = gate
+        return gate
 
     def transcribe(self, media: Path) -> list[Segment]:
+        with self.in_flight.track():
+            gate = self.gates.get(media.name)
+            if gate is not None:
+                gate.pass_through()
+            return self._transcribe(media)
+
+    def _transcribe(self, media: Path) -> list[Segment]:
         self.transcribed.append(media)
         if self.failure is not None:
             raise TranscriptionError(self.failure)
@@ -199,3 +280,21 @@ class RecordingOpener:
 
     def open(self, path: Path) -> None:
         self.opened.append(path)
+
+
+class SpawnedTranscriber:
+    """A speech model for worker processes: says which process it ran in and how many
+    times that process loaded the model ("<pid> <loads>"). A file named `crash.mp4` kills
+    the process; `unreadable.mp4` fails like a file the model cannot read."""
+
+    loads = 0
+
+    def __init__(self) -> None:
+        SpawnedTranscriber.loads += 1
+
+    def transcribe(self, media: Path) -> list[Segment]:
+        if media.name == "crash.mp4":
+            os._exit(1)
+        if media.name == "unreadable.mp4":
+            raise TranscriptionError(f"ffmpeg could not read {media.name}")
+        return [Segment(0.0, 1.0, f"{os.getpid()} {SpawnedTranscriber.loads}")]

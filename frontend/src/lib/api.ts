@@ -83,19 +83,63 @@ export interface Video {
   transcript_source: TranscriptSource | null
 }
 
+/**
+ * `queued`: waiting for a download slot. `downloading`: `progress` holds the percentage.
+ * `downloaded`: in its Collection, waiting for a transcription worker. `transcribing`: its
+ * Transcript is being made. `done` / `failed`: finished; `error` says why it failed.
+ */
+export type VideoStatus =
+  | 'queued'
+  | 'downloading'
+  | 'downloaded'
+  | 'transcribing'
+  | 'done'
+  | 'failed'
+
 export interface JobVideo {
   video_id: string
   title: string
   collection: string
-  status: 'done' | 'failed'
+  status: VideoStatus
+  /** Download percentage (0-100) while downloading, otherwise null. */
+  progress: number | null
+  /** The video's file in its Collection once downloaded. */
   file: string | null
   error: string | null
 }
 
 export interface Job {
+  id: number
   url: string
+  /** The playlist's title, or the video's for a video submitted on its own. */
+  title: string
+  collection: string
+  submitted_at: string
   videos: JobVideo[]
 }
+
+/** The Job stream starts with every Job as of change `seq`... */
+export interface SnapshotEvent {
+  seq: number
+  jobs: Job[]
+}
+
+/** ...then numbers each change after it: a new Job... */
+export interface JobAddedEvent {
+  seq: number
+  job: Job
+}
+
+/** ...or a video's new state. `position` is the video's 0-based place in its Job. */
+export interface VideoChangedEvent {
+  seq: number
+  job_id: number
+  position: number
+  video: JobVideo
+}
+
+/** The server-sent event stream of Job changes (events `snapshot`, `job` and `video`). */
+export const JOB_EVENTS_URL = '/api/events'
 
 export function submitUrl(url: string): Promise<Job> {
   return request<Job>('/api/jobs', { method: 'POST', body: JSON.stringify({ url }) })
