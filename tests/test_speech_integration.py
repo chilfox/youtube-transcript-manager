@@ -15,6 +15,7 @@ import pytest
 
 from youtube_transcript_manager.speech import BreezeTranscriber
 from youtube_transcript_manager.transcripts import TranscriptBuilder
+from youtube_transcript_manager.youtube import YtDlpVideoSource
 
 pytestmark = pytest.mark.integration
 
@@ -28,7 +29,8 @@ def test_the_real_transcriber_writes_a_traditional_chinese_transcript(tmp_path: 
     clip = tmp_path / "clip.aiff"
     subprocess.run([say, "-v", "Meijia", "-o", str(clip), SPOKEN], check=True)
 
-    transcript = TranscriptBuilder(BreezeTranscriber()).build(clip)
+    builder = TranscriptBuilder(YtDlpVideoSource(), BreezeTranscriber)
+    transcript = builder.build(clip, "clip", use_youtube_subtitles=False)
 
     first_cue = transcript.srt.splitlines()[:3]
     assert first_cue[0] == "1"

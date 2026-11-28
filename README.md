@@ -65,6 +65,13 @@ converted to Traditional Chinese with Taiwanese phrasing (OpenCC `s2twp`). The T
 saved next to the video with the same name (`Title.srt` beside `Title.mp4`), so VLC and IINA load
 it automatically. A video whose Transcript failed is transcribed again when you resubmit it.
 
+With "Use YouTube subtitles" on (the default), a YouTube subtitle track in the video's own
+language, uploaded or auto-generated, becomes the Transcript instead and the speech model is
+skipped. Uploaded tracks are preferred. When YouTube does not report the video's language, it
+is treated as Chinese. Chinese tracks are converted with OpenCC `s2twp` too. Without a matching
+track, or if it cannot be fetched, the speech model runs. The dashboard shows each Transcript's
+source.
+
 The model (about 3 GB) is downloaded into the Hugging Face cache (`~/.cache/huggingface`) the
 first time a video is transcribed. If that download stalls, Hugging Face's Xet transfer is the
 usual cause: stop the tool and start it with Xet disabled once, until the model is in the cache:

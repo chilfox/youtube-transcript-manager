@@ -17,6 +17,7 @@ from youtube_transcript_manager.adapters import (
     Playlist,
     Transcriber,
     TranscriptionError,
+    VideoDetails,
     VideoEntry,
     VideoSource,
     VideoSourceError,
@@ -79,9 +80,7 @@ class Jobs:
         self._library = library
         self._video_source = video_source
         self._settings = settings
-        self._transcriber_factory = transcriber_factory
-        # Created on first use: the real Transcriber loads the speech model.
-        self._builder: TranscriptBuilder | None = None
+        self._transcript_builder = TranscriptBuilder(video_source, transcriber_factory)
 
     def submit(self, url: str) -> Job:
         """Resolve `url` and download what it points to. Raises UnsupportedSubmissionError."""
@@ -121,14 +120,20 @@ class Jobs:
         """Bring one video into `collection` (unless its file is already there), then give it
         a Transcript (unless it has one)."""
         video = collection.find(entry.id)
+        details: VideoDetails | None = None
         if video is None:
             downloaded = self._download(collection, entry)
             if isinstance(downloaded, JobVideo):
                 return downloaded
-            video = downloaded
+            video, details = downloaded
         if not video.has_transcript:
             try:
-                transcript = self._transcript_builder().build(video.path)
+                transcript = self._transcript_builder.build(
+                    video.path,
+                    entry.id,
+                    use_youtube_subtitles=self._settings().use_youtube_subtitles,
+                    details=details,
+                )
                 video = collection.add_transcript(video.file, transcript.srt, transcript.source)
             except (TranscriptionError, NewerMetadataError, NotFoundError, OSError) as exc:
                 return JobVideo.of(
@@ -136,8 +141,11 @@ class Jobs:
                 )
         return JobVideo.of(entry, collection, "done", file=video.file)
 
-    def _download(self, collection: Collection, entry: VideoEntry) -> LibraryVideo | JobVideo:
-        """Download one video into `collection`; a failed JobVideo if that fails."""
+    def _download(
+        self, collection: Collection, entry: VideoEntry
+    ) -> tuple[LibraryVideo, VideoDetails] | JobVideo:
+        """Download one video into `collection`, with the details its download revealed
+        (docs/adr/0002); a failed JobVideo if that fails."""
         settings = self._settings()
         options = DownloadOptions(
             max_height=settings.max_resolution, connections=settings.connections_per_video
@@ -152,12 +160,7 @@ class Jobs:
         except BaseException:
             collection.discard_work(entry.id)
             raise
-        return video
-
-    def _transcript_builder(self) -> TranscriptBuilder:
-        if self._builder is None:
-            self._builder = TranscriptBuilder(self._transcriber_factory())
-        return self._builder
+        return video, downloaded.details
 
 
 def _first_occurrences(playlist: Playlist) -> list[VideoEntry]:
