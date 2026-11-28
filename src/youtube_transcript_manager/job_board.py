@@ -16,7 +16,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import ClassVar, Literal
 
 _log = logging.getLogger(__name__)
 
@@ -57,12 +57,15 @@ class Job:
 class Snapshot:
     """Every Job as of change number `seq`."""
 
+    # What a subscriber's stream calls it.
+    event: ClassVar[str] = "snapshot"
     seq: int
     jobs: tuple[Job, ...]
 
 
 @dataclass(frozen=True)
 class JobAdded:
+    event: ClassVar[str] = "job"
     seq: int
     job: Job
 
@@ -71,6 +74,7 @@ class JobAdded:
 class VideoChanged:
     """The video at `position` (0-based) in Job `job_id` is now `video`."""
 
+    event: ClassVar[str] = "video"
     seq: int
     job_id: int
     position: int
@@ -84,6 +88,7 @@ class JobBoard:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[int, Job] = {}
+        self._last_job_id = 0
         self._seq = 0
         self._subscribers: dict[int, Callable[[Change | None], object]] = {}
         self._next_subscriber = 0
@@ -92,8 +97,9 @@ class JobBoard:
     def add(self, url: str, title: str, collection: str, videos: list[JobVideo]) -> Job:
         """Post a new Job with its videos queued."""
         with self._lock:
+            self._last_job_id += 1
             job = Job(
-                id=len(self._jobs) + 1,
+                id=self._last_job_id,
                 url=url,
                 title=title,
                 collection=collection,
@@ -147,7 +153,8 @@ class JobBoard:
         """The current Snapshot, and from then on every change passed to `deliver`, then
         None if the board closes. `deliver` is called on the changing thread with the board
         locked, so it must only hand the change over (e.g. to an event loop); if it raises,
-        the subscription ends. Returns the snapshot and a function that ends the
+        the subscription ends as if the board closed (it is given None, if it takes it).
+        Returns the snapshot and a function that ends the
         subscription."""
         with self._lock:
             key = self._next_subscriber
@@ -165,14 +172,12 @@ class JobBoard:
         return snapshot, unsubscribe
 
     def close(self) -> None:
-        """End every subscription (each gets None), e.g. because the tool is stopping."""
+        """End every subscription (each gets None), e.g. because the tool is stopping.
+        Closing again does nothing."""
         with self._lock:
             self._closed = True
             for deliver in self._subscribers.values():
-                try:
-                    deliver(None)
-                except Exception:
-                    _log.debug("A Job board subscriber could not take the end")
+                _end(deliver)
             self._subscribers.clear()
 
     def _next_seq(self) -> int:
@@ -184,5 +189,14 @@ class JobBoard:
             try:
                 deliver(change)
             except Exception:
-                _log.debug("Dropping a Job board subscriber that could not take a change")
+                # A subscriber that missed a change must not carry on as if it had not.
+                _log.debug("Ending a Job board subscriber that could not take a change")
                 del self._subscribers[key]
+                _end(deliver)
+
+
+def _end(deliver: Callable[[Change | None], object]) -> None:
+    try:
+        deliver(None)
+    except Exception:
+        _log.debug("A Job board subscriber could not take the end")

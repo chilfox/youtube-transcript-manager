@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterator
 from typing import Any
 
-from tests.conftest import Harness
-from youtube_transcript_manager.app import end_job_streams
+from tests.conftest import GRACE_PERIOD, Harness
 
 PLAYLIST = [(f"video{n:06d}", f"Part {n}") for n in range(1, 5)]
 
@@ -114,12 +114,14 @@ def test_a_client_that_connects_mid_job_starts_from_its_current_state(live: Harn
     ]
 
 
-def test_open_streams_end_when_the_server_stops(live: Harness) -> None:
+def test_open_streams_end_as_soon_as_the_server_stops(live: Harness) -> None:
     with live.client.stream("GET", "/api/events") as response:
         events = _events(response.iter_lines())
         assert next(events)[0] == "snapshot"
-        assert live.app is not None
+        started = time.monotonic()
 
-        end_job_streams(live.app)
+        live.stop_server()
 
         assert list(events) == []
+    # Rather than after the server's grace period for open requests.
+    assert time.monotonic() - started < GRACE_PERIOD / 2

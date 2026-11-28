@@ -7,14 +7,15 @@ import sys
 import threading
 import time
 import webbrowser
-from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 import uvicorn
+from fastapi import FastAPI
 
 from youtube_transcript_manager.adapters import Adapters, MacOpener
-from youtube_transcript_manager.app import create_app, end_job_streams
+from youtube_transcript_manager.app import create_app, stop
 from youtube_transcript_manager.settings import SettingsDocumentError
 from youtube_transcript_manager.speech import BreezeTranscriber
 from youtube_transcript_manager.transcription_workers import ProcessWorker
@@ -37,18 +38,19 @@ def production_adapters() -> Adapters:
     )
 
 
-class _Server(uvicorn.Server):
-    """A uvicorn server that ends the dashboard's live Job streams when asked to stop:
-    they never end by themselves, so uvicorn would otherwise wait for them."""
+class Server(uvicorn.Server):
+    """A uvicorn server for the tool's app that stops the tool as soon as it is asked to
+    stop (see `app.stop`), rather than when its open Job streams have ended: they never
+    end by themselves, so uvicorn would wait for them until its grace period ran out."""
 
-    def __init__(self, config: uvicorn.Config, on_exit: Callable[[], None]) -> None:
-        super().__init__(config)
-        self._on_exit = on_exit
+    def __init__(self, app: FastAPI, **config: Any) -> None:
+        super().__init__(uvicorn.Config(app, **config))
+        self._app = app
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         # On a thread of its own: the signal handler may have interrupted code that holds
-        # the lock ending the streams needs.
-        threading.Thread(target=self._on_exit, daemon=True).start()
+        # a lock stopping needs.
+        threading.Thread(target=stop, args=(self._app,), daemon=True).start()
         super().handle_exit(sig, frame)
 
 
@@ -98,10 +100,7 @@ def main(argv: list[str] | None = None) -> None:
     except SettingsDocumentError as exc:
         sys.exit(str(exc))
 
-    server = _Server(
-        uvicorn.Config(app, host=HOST, port=PORT, timeout_graceful_shutdown=SHUTDOWN_GRACE),
-        on_exit=lambda: end_job_streams(app),
-    )
+    server = Server(app, host=HOST, port=PORT, timeout_graceful_shutdown=SHUTDOWN_GRACE)
     url = f"http://{HOST}:{PORT}/"
     if not args.no_browser:
         _open_browser_when_ready(server, url)

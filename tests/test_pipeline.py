@@ -150,6 +150,28 @@ def test_new_connection_and_worker_settings_apply_to_later_videos(harness: Harne
     assert Placeholder.read(course / _files(2)).connections == 8
 
 
+def test_lowering_the_worker_count_stops_a_surplus_worker_as_soon_as_it_finishes(
+    harness: Harness,
+) -> None:
+    harness.change_settings(transcription_workers=2)
+    playlist = harness.video_source.add_playlist("PL123", "Course", PLAYLIST[:2])
+    gates = [harness.transcriber.hold(_files(n)) for n in (1, 2)]
+    job = harness.start(playlist.url)
+    harness.wait_for(lambda: harness.transcriber.in_flight.now == 2, "two transcriptions")
+
+    harness.change_settings(transcription_workers=1)
+    gates[0].open()
+
+    # One worker is enough now, so the one that finished frees its memory at once.
+    harness.wait_for(lambda: harness.statuses(job)[0] == "done", "the first video")
+    workers = harness.workers
+    assert workers is not None
+    harness.wait_for(lambda: workers.now == 1, "one worker to remain")
+    gates[1].open()
+    harness.wait_until_finished(job)
+    assert workers.now == 1
+
+
 def test_jobs_queued_back_to_back_share_the_download_slots(harness: Harness) -> None:
     harness.change_settings(concurrent_downloads=1)
     first = harness.video_source.add_video("aaaaaaaaaaa", "First")

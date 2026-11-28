@@ -3,6 +3,7 @@ folder and library root, with fake adapters injected."""
 
 from __future__ import annotations
 
+import signal
 import socket
 import threading
 import time
@@ -14,17 +15,19 @@ from urllib.parse import quote
 
 import httpx2
 import pytest
-import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests.fakes import FakeTranscriber, FakeVideoSource, RecordingOpener
-from youtube_transcript_manager.adapters import Adapters
+from tests.fakes import FakeTranscriber, FakeVideoSource, RecordingOpener, RunningWorkers
+from youtube_transcript_manager.adapters import Adapters, TranscriptionWorker
 from youtube_transcript_manager.app import create_app
+from youtube_transcript_manager.cli import Server
 from youtube_transcript_manager.transcription_workers import InProcessWorker
 
 # How long a test waits for the background pipeline before it fails.
 WAIT_SECONDS = 10.0
+# Seconds a stopping live server waits for open requests.
+GRACE_PERIOD = 10
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -58,8 +61,13 @@ class Harness:
     # Serve over real HTTP on a free local port (for streams and the browser) rather than
     # in-process.
     live: bool = False
-    # How many times a transcription worker loaded the speech model.
+    # Starts one transcription worker; by default one that runs `transcriber` on the
+    # calling thread.
+    transcription_worker: Callable[[], TranscriptionWorker] | None = None
+    # How many times a transcription worker loaded `transcriber`.
     models_loaded: int = 0
+    # The transcription workers running, once started.
+    workers: RunningWorkers | None = None
     # The running app, once started.
     app: FastAPI | None = None
     _client: httpx2.Client | None = None
@@ -165,6 +173,10 @@ class Harness:
         if self._client is not None:
             self._client.__exit__(None, None, None)
             self._client = None
+        self.stop_server()
+
+    def stop_server(self) -> None:
+        """Stop the live server as Ctrl-C stops the tool's, leaving the client open."""
         if self._server is not None:
             self._server.stop()
             self._server = None
@@ -175,11 +187,14 @@ class Harness:
         return self.transcriber
 
     def _start(self) -> httpx2.Client:
+        self.workers = RunningWorkers(
+            self.transcription_worker or (lambda: InProcessWorker(self._load_model))
+        )
         app = create_app(
             settings_path=self.settings_path,
             adapters=Adapters(
                 video_source=self.video_source,
-                transcription_worker=lambda: InProcessWorker(self._load_model),
+                transcription_worker=self.workers,
                 opener=self.opener,
             ),
             default_library_root=self.default_library_root,
@@ -195,14 +210,14 @@ class Harness:
 
 
 class LiveServer:
-    """Serves an app with uvicorn on a free local port, on a background thread."""
+    """Serves an app on a free local port, on a background thread, with the server the
+    console command uses."""
 
     def __init__(self, app: FastAPI) -> None:
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._socket.bind(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self._socket.getsockname()[1]}"
-        config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=1)
-        self._server = uvicorn.Server(config)
+        self._server = Server(app, log_level="warning", timeout_graceful_shutdown=GRACE_PERIOD)
         self._thread = threading.Thread(
             target=self._server.run, kwargs={"sockets": [self._socket]}, daemon=True
         )
@@ -214,8 +229,8 @@ class LiveServer:
             time.sleep(0.01)
 
     def stop(self) -> None:
-        self._server.should_exit = True
-        self._thread.join(WAIT_SECONDS)
+        self._server.handle_exit(signal.SIGINT, None)
+        self._thread.join(WAIT_SECONDS + GRACE_PERIOD)
         self._socket.close()
 
 

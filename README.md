@@ -68,8 +68,11 @@ Jobs run in the background and share the same workers, first come first served. 
 connections. As soon as a video is downloaded it moves on to transcription, so later videos
 keep downloading meanwhile. Up to "transcription workers" videos are transcribed at once; each
 worker is a separate process that loads the speech model (about 3 GB of memory) once and keeps
-it for the next video, so raise this only if you have the memory. Changed settings apply to
-work that starts afterwards; nothing needs a restart.
+it for the next video, so raise this only if you have the memory. Lowering it stops each
+surplus worker as soon as it finishes its video. A worker that crashes, or gives no result
+for longer than the video's own duration plus 10 minutes (Breeze normally needs about a
+sixteenth of it), fails that video and is replaced by a fresh one. Changed settings apply
+to work that starts afterwards; nothing needs a restart.
 
 ## Transcripts
 

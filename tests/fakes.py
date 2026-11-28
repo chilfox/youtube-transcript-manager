@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,6 +26,7 @@ from youtube_transcript_manager.adapters import (
     SingleVideo,
     SubtitleTrack,
     TranscriptionError,
+    TranscriptionWorker,
     VideoDetails,
     VideoEntry,
     VideoSourceError,
@@ -97,6 +99,8 @@ class FakeVideo:
     # When set, the download reports `held_at` progress, then waits for the gate.
     gate: Gate | None = None
     held_at: float = 0.25
+    # When set, the download is a copy of this media file rather than a placeholder.
+    media: Path | None = None
 
     @property
     def url(self) -> str:
@@ -215,8 +219,11 @@ class FakeVideoSource:
             video.gate.pass_through()
         on_progress(0.5)
         file = work_dir / "video.mp4"
-        placeholder = Placeholder(video_id, options.max_height, options.connections)
-        file.write_text(json.dumps(asdict(placeholder)))
+        if video.media is not None:
+            shutil.copyfile(video.media, file)
+        else:
+            placeholder = Placeholder(video_id, options.max_height, options.connections)
+            file.write_text(json.dumps(asdict(placeholder)))
         on_progress(1.0)
         return DownloadedVideo(file=file, details=video.details())
 
@@ -274,6 +281,42 @@ class FakeTranscriber:
         return list(self.segments)
 
 
+class RunningWorkers:
+    """Wraps a transcription worker factory, counting the workers started and not yet
+    stopped."""
+
+    def __init__(self, start: Callable[[], TranscriptionWorker]) -> None:
+        self._start = start
+        self._lock = threading.Lock()
+        self.now = 0
+
+    def __call__(self) -> TranscriptionWorker:
+        worker = self._start()
+        with self._lock:
+            self.now += 1
+        return _CountedWorker(worker, self._stopped)
+
+    def _stopped(self) -> None:
+        with self._lock:
+            self.now -= 1
+
+
+class _CountedWorker:
+    def __init__(self, worker: TranscriptionWorker, on_close: Callable[[], None]) -> None:
+        self._worker = worker
+        self._on_close = on_close
+        self._closed = False
+
+    def transcribe(self, media: Path) -> list[Segment]:
+        return self._worker.transcribe(media)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._worker.close()
+            self._on_close()
+
+
 class RecordingOpener:
     def __init__(self) -> None:
         self.opened: list[Path] = []
@@ -285,7 +328,8 @@ class RecordingOpener:
 class SpawnedTranscriber:
     """A speech model for worker processes: says which process it ran in and how many
     times that process loaded the model ("<pid> <loads>"). A file named `crash.mp4` kills
-    the process; `unreadable.mp4` fails like a file the model cannot read."""
+    the process, `hang.mp4` never finishes, and `unreadable.mp4` fails like a file the
+    model cannot read."""
 
     loads = 0
 
@@ -295,6 +339,8 @@ class SpawnedTranscriber:
     def transcribe(self, media: Path) -> list[Segment]:
         if media.name == "crash.mp4":
             os._exit(1)
+        if media.name == "hang.mp4":
+            threading.Event().wait()
         if media.name == "unreadable.mp4":
             raise TranscriptionError(f"ffmpeg could not read {media.name}")
         return [Segment(0.0, 1.0, f"{os.getpid()} {SpawnedTranscriber.loads}")]

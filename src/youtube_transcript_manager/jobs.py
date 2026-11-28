@@ -24,7 +24,7 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -53,7 +53,7 @@ from youtube_transcript_manager.library import (
 )
 from youtube_transcript_manager.settings import Settings
 from youtube_transcript_manager.stages import Stage
-from youtube_transcript_manager.transcription_workers import TranscriptionWorkers
+from youtube_transcript_manager.transcription_workers import Transcribe, TranscriptionWorkers
 from youtube_transcript_manager.transcripts import Transcript, TranscriptBuilder
 
 _log = logging.getLogger(__name__)
@@ -71,13 +71,19 @@ class _Work:
     position: int
     collection: Collection
     entry: VideoEntry
-    # Set (under the Jobs lock) once the video is done or failed.
-    finished: bool = False
 
     @property
     def key(self) -> tuple[Path, str]:
         """Identifies the video across Jobs: the same video in the same Collection."""
         return self.collection.path, self.entry.id
+
+
+@dataclass(eq=False)
+class _Claim:
+    """A video in progress: the work on it now, and that of later Jobs waiting for it."""
+
+    owner: _Work
+    waiting: deque[_Work] = field(default_factory=deque)
 
 
 class Jobs:
@@ -94,11 +100,12 @@ class Jobs:
         self._settings = settings
         self._transcripts = TranscriptBuilder(video_source)
         self._downloads = Stage("download", lambda: settings().concurrent_downloads)
-        self._transcriptions = Stage("transcription", lambda: settings().transcription_workers)
-        self._workers = TranscriptionWorkers(transcription_worker)
+        self._transcriptions = TranscriptionWorkers(
+            transcription_worker, lambda: settings().transcription_workers
+        )
         self._lock = threading.Lock()
-        # Videos in progress, each with the work of later Jobs waiting for it.
-        self._in_progress: dict[tuple[Path, str], deque[_Work]] = {}
+        # Videos in progress, by `_Work.key`.
+        self._in_progress: dict[tuple[Path, str], _Claim] = {}
 
     def submit(self, url: str) -> Job:
         """Resolve `url` and start bringing in what it points to; returns the Job as
@@ -130,14 +137,14 @@ class Jobs:
     def settings_changed(self) -> None:
         """Apply new Settings to work that has not started yet."""
         self._downloads.wake()
-        self._transcriptions.wake()
-        self._workers.trim(self._settings().transcription_workers)
+        self._transcriptions.limit_changed()
 
     def close(self) -> None:
-        """Start no more work and stop the transcription workers."""
+        """Start no more work, stop the transcription workers and end every subscription
+        to the board. Closing again does nothing."""
         self._downloads.close()
         self._transcriptions.close()
-        self._workers.close()
+        self.board.close()
 
     def _start(
         self, url: str, title: str, collection: Collection, entries: list[VideoEntry]
@@ -151,39 +158,30 @@ class Jobs:
         for position, entry in enumerate(entries):
             work = _Work(job.id, position, collection, entry)
             with self._lock:
-                waiting = self._in_progress.get(work.key)
-                if waiting is not None:
-                    waiting.append(work)
+                claim = self._in_progress.get(work.key)
+                if claim is not None:
+                    claim.waiting.append(work)
                     continue
-                self._in_progress[work.key] = deque()
+                self._in_progress[work.key] = _Claim(work)
             self._downloads.submit(partial(self._fetch, work))
         return job
-
-    def _set(
-        self,
-        work: _Work,
-        status: VideoStatus,
-        *,
-        progress: int | None = None,
-        file: str | None = None,
-    ) -> None:
-        self.board.update(work.job_id, work.position, status, progress=progress, file=file)
 
     def _finish(
         self, work: _Work, status: VideoStatus, *, file: str | None, error: str | None = None
     ) -> None:
-        """Mark the video done or failed (once), and let the next Job waiting for the same
-        video have it."""
+        """Mark the video done or failed and, in the same step, hand it to the next Job
+        waiting for it. Work that has finished already is left as it is."""
         with self._lock:
-            if work.finished:
+            claim = self._in_progress.get(work.key)
+            if claim is None or claim.owner is not work:
                 return
-            work.finished = True
-        self.board.update(work.job_id, work.position, status, file=file, error=error)
-        with self._lock:
-            waiting = self._in_progress.pop(work.key)
-            successor = waiting.popleft() if waiting else None
-            if successor is not None:
-                self._in_progress[work.key] = waiting
+            # The board never calls back into Jobs, so posting under this lock is safe.
+            self.board.update(work.job_id, work.position, status, file=file, error=error)
+            successor = claim.waiting.popleft() if claim.waiting else None
+            if successor is None:
+                del self._in_progress[work.key]
+            else:
+                claim.owner = successor
         if successor is not None:
             self._downloads.submit(partial(self._fetch, successor))
 
@@ -205,12 +203,12 @@ class Jobs:
             if self._settings().use_youtube_subtitles:
                 track = self._transcripts.youtube_track(work.entry.id, details)
             if track is not None:
-                self._set(work, "transcribing", file=video.file)
+                self.board.update(work.job_id, work.position, "transcribing", file=video.file)
                 transcript = self._transcripts.from_youtube(work.entry.id, track)
                 if transcript is not None:
                     self._save(work, video, transcript)
                     return
-            self._set(work, "downloaded", file=video.file)
+            self.board.update(work.job_id, work.position, "downloaded", file=video.file)
             self._transcriptions.submit(partial(self._transcribe, work, video))
         except Exception as exc:
             self._fail_unexpectedly(work, exc)
@@ -223,7 +221,7 @@ class Jobs:
             max_height=settings.max_resolution, connections=settings.connections_per_video
         )
         collection, entry = work.collection, work.entry
-        self._set(work, "downloading", progress=0)
+        self.board.update(work.job_id, work.position, "downloading", progress=0)
         reported = 0
 
         def on_progress(fraction: float) -> None:
@@ -231,7 +229,7 @@ class Jobs:
             percent = max(0, min(100, int(fraction * 100)))
             if percent > reported:
                 reported = percent
-                self._set(work, "downloading", progress=percent)
+                self.board.update(work.job_id, work.position, "downloading", progress=percent)
 
         try:
             work_dir = collection.work_dir(entry.id)
@@ -246,14 +244,12 @@ class Jobs:
             raise
         return video, downloaded.details
 
-    def _transcribe(self, work: _Work, video: LibraryVideo) -> None:
+    def _transcribe(self, work: _Work, video: LibraryVideo, transcribe: Transcribe) -> None:
         """The transcription stage: recognise the video's speech on a transcription worker."""
         try:
-            self._set(work, "transcribing", file=video.file)
+            self.board.update(work.job_id, work.position, "transcribing", file=video.file)
             try:
-                segments = self._workers.transcribe(
-                    video.path, self._settings().transcription_workers
-                )
+                segments = transcribe(video.path)
             except TranscriptionError as exc:
                 self._finish(work, "failed", file=video.file, error=f"Transcript: {exc}")
                 return

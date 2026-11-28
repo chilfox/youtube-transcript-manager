@@ -27,7 +27,8 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     // The browser reconnects by itself; the server then starts again with a snapshot.
     source.addEventListener('error', () => setConnected(false))
     return () => source.close()
-  }, [])
+    // A missed change (`resyncs`) needs a fresh snapshot, which a new connection starts with.
+  }, [state.resyncs])
 
   const value = useMemo(() => ({ ...state, connected }), [state, connected])
   return <JobsContext value={value}>{children}</JobsContext>

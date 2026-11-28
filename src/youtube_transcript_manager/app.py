@@ -16,7 +16,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, ConfigDict
 
 from youtube_transcript_manager.adapters import Adapters
-from youtube_transcript_manager.job_board import Change, Job, JobAdded, JobBoard, Snapshot
+from youtube_transcript_manager.job_board import Change, Job, Snapshot
 from youtube_transcript_manager.jobs import Jobs, UnsupportedSubmissionError
 from youtube_transcript_manager.library import (
     CollectionSummary,
@@ -72,12 +72,12 @@ def create_app(
     jobs = Jobs(library, adapters.video_source, store.get, adapters.transcription_worker)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
-        jobs.close()
+        stop(app)
 
     app = FastAPI(title="YouTube Transcript Manager", lifespan=lifespan)
-    app.state.job_board = jobs.board
+    app.state.jobs = jobs
 
     @app.exception_handler(InvalidSettingsError)
     async def invalid_settings(_: Request, exc: InvalidSettingsError) -> JSONResponse:
@@ -157,22 +157,18 @@ def create_app(
     return app
 
 
-def end_job_streams(app: FastAPI) -> None:
-    """End every open Job stream (`/api/events`), so a stopping server need not wait for
-    them: they never end by themselves."""
-    board: JobBoard = app.state.job_board
-    board.close()
+def stop(app: FastAPI) -> None:
+    """Stop the tool: start no more work, stop the transcription workers and end every
+    open Job stream (`/api/events`). The app's lifespan does this when the server stops.
+    A server that waits for open requests before it ends the lifespan, as uvicorn does,
+    must call it as soon as it is asked to stop: Job streams never end by themselves.
+    Calling it again does nothing."""
+    jobs: Jobs = app.state.jobs
+    jobs.close()
 
 
 def _event(item: Snapshot | Change) -> ServerSentEvent:
-    kind = (
-        "snapshot"
-        if isinstance(item, Snapshot)
-        else "job"
-        if isinstance(item, JobAdded)
-        else "video"
-    )
-    return ServerSentEvent(event=kind, id=str(item.seq), data=jsonable_encoder(item))
+    return ServerSentEvent(event=item.event, id=str(item.seq), data=jsonable_encoder(item))
 
 
 def _serve_dashboard(app: FastAPI, static_dir: Path) -> None:

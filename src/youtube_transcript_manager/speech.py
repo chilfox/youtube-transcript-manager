@@ -3,8 +3,8 @@ mlx-whisper on Apple Silicon.
 
 mlx-whisper keeps one model per process and holds the GIL while it decodes, so the model
 is loaded when a `BreezeTranscriber` is created, and parallel transcription belongs in
-worker processes: each one creates a single `BreezeTranscriber` (e.g. in a process pool
-initializer) and reuses it. The class holds no state of its own and returns only plain
+worker processes: each one creates a single `BreezeTranscriber` and reuses it
+(docs/adr/0005). The class holds no state of its own and returns only plain
 `Segment`s, so it can be created and called in a spawned process.
 """
 
