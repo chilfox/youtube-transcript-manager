@@ -44,9 +44,12 @@ class FakeVideo:
     id: str
     title: str
     language: str | None = None
-    subtitle_tracks: tuple[SubtitleTrack, ...] = ()
+    # The Subtitle tracks YouTube offers, each with its WebVTT text.
+    subtitles: dict[SubtitleTrack, str] = field(default_factory=dict)
     # When set, the download writes a partial file and then fails with this reason.
     failure: str | None = None
+    # When set, fetching any Subtitle track fails with this reason.
+    subtitle_failure: str | None = None
 
     @property
     def url(self) -> str:
@@ -57,7 +60,7 @@ class FakeVideo:
             id=self.id,
             title=self.title,
             language=self.language,
-            subtitle_tracks=self.subtitle_tracks,
+            subtitle_tracks=tuple(self.subtitles),
         )
 
 
@@ -68,8 +71,16 @@ class FakeVideoSource:
 
     videos: dict[str, FakeVideo] = field(default_factory=dict)
 
-    def add_video(self, video_id: str, title: str, *, failure: str | None = None) -> FakeVideo:
-        video = FakeVideo(video_id, title, failure=failure)
+    def add_video(
+        self,
+        video_id: str,
+        title: str,
+        *,
+        language: str | None = None,
+        subtitles: dict[SubtitleTrack, str] | None = None,
+        failure: str | None = None,
+    ) -> FakeVideo:
+        video = FakeVideo(video_id, title, language, dict(subtitles or {}), failure)
         self.videos[video_id] = video
         return video
 
@@ -101,7 +112,16 @@ class FakeVideoSource:
         return DownloadedVideo(file=file, details=video.details())
 
     def fetch_subtitle(self, video_id: str, track: SubtitleTrack, work_dir: Path) -> Path:
-        raise NotImplementedError("scripted subtitle tracks arrive with YouTube subtitles")
+        video = self._video(video_id)
+        if video.subtitle_failure is not None:
+            raise VideoSourceError(video.subtitle_failure)
+        try:
+            vtt = video.subtitles[track]
+        except KeyError:
+            raise VideoSourceError(f"YouTube has no {track.language} WebVTT subtitles.") from None
+        file = work_dir / f"subtitle.{track.language}.vtt"
+        file.write_text(vtt, encoding="utf-8")
+        return file
 
     def _video(self, video_id: str) -> FakeVideo:
         try:

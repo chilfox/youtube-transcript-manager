@@ -11,7 +11,7 @@ const ADDED = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyl
 
 const SOURCE_LABELS: Record<TranscriptSource, string> = {
   speech_model: 'Speech model',
-  youtube: 'YouTube subtitles',
+  youtube: 'YouTube',
 }
 
 /** Whether the video has a Transcript and, when known, where it came from. */
