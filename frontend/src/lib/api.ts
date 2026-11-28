@@ -58,7 +58,10 @@ export function updateSettings(settings: Settings): Promise<Settings> {
   return request<Settings>('/api/settings', { method: 'PUT', body: JSON.stringify(settings) })
 }
 
-export type CollectionKind = 'singles' | 'playlist' | 'folder'
+/** `linked`: remembers the YouTube playlist it came from. `unlinked`: e.g. made in Finder. */
+export type CollectionKind = 'singles' | 'linked' | 'unlinked'
+
+export type TranscriptSource = 'youtube' | 'speech_model'
 
 export interface Collection {
   name: string
@@ -69,11 +72,15 @@ export interface Collection {
 export interface Video {
   /** Identifies the video within its Collection. */
   file: string
-  title: string
+  /** The YouTube id when known, for correlating with Jobs. */
   video_id: string | null
+  title: string
   url: string | null
   index: number | null
   added_at: string
+  has_transcript: boolean
+  /** Where the Transcript came from; null without a Transcript or when unknown. */
+  transcript_source: TranscriptSource | null
 }
 
 export interface JobVideo {

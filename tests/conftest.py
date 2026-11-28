@@ -6,6 +6,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -55,6 +57,38 @@ class Harness:
             self._client = self._start()
         return self._client
 
+    @property
+    def singles(self) -> Path:
+        """The Singles Collection folder under the default library root."""
+        return self.default_library_root / "Singles"
+
+    def submit(self, url: str) -> dict[str, Any]:
+        """Submit a URL as a Job and return the Job as the API reports it."""
+        response = self.client.post("/api/jobs", json={"url": url})
+        assert response.status_code == 200, response.text
+        job: dict[str, Any] = response.json()
+        return job
+
+    def download(self, video_id: str, title: str) -> dict[str, Any]:
+        """Register a video with the fake Video source and submit its URL."""
+        return self.submit(self.video_source.add_video(video_id, title).url)
+
+    def videos(self, collection: str) -> list[dict[str, Any]]:
+        response = self.client.get(f"/api/collections/{quote(collection, safe='')}/videos")
+        assert response.status_code == 200, response.text
+        videos: list[dict[str, Any]] = response.json()
+        return videos
+
+    def open(self, collection: str, file: str) -> int:
+        """Ask to open a video; returns the HTTP status."""
+        path = f"/api/collections/{quote(collection, safe='')}/videos/{quote(file, safe='')}/open"
+        return self.client.post(path).status_code
+
+    def change_settings(self, **changes: Any) -> None:
+        settings = self.client.get("/api/settings").json()
+        response = self.client.put("/api/settings", json={**settings, **changes})
+        assert response.status_code == 200, response.text
+
     def restart(self) -> TestClient:
         """Stop the current instance (if any) and start a fresh one on the same folders."""
         self.stop()
@@ -93,3 +127,8 @@ def harness(tmp_path: Path) -> Iterator[Harness]:
 @pytest.fixture
 def client(harness: Harness) -> TestClient:
     return harness.client
+
+
+def visible_files(folder: Path) -> list[str]:
+    """What Finder shows in `folder` (hidden entries excluded), sorted."""
+    return sorted(p.name for p in folder.iterdir() if not p.name.startswith("."))

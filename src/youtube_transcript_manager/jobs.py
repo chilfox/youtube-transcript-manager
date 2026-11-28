@@ -17,7 +17,7 @@ from youtube_transcript_manager.adapters import (
     VideoSource,
     VideoSourceError,
 )
-from youtube_transcript_manager.library import Collection, Library
+from youtube_transcript_manager.library import Collection, Library, NewerMetadataError
 from youtube_transcript_manager.settings import Settings
 
 VideoStatus = Literal["done", "failed"]
@@ -37,6 +37,18 @@ class JobVideo:
     file: str | None = None
     # Why the video failed, for the user.
     error: str | None = None
+
+    @classmethod
+    def of(
+        cls,
+        entry: VideoEntry,
+        collection: Collection,
+        status: VideoStatus,
+        *,
+        file: str | None = None,
+        error: str | None = None,
+    ) -> JobVideo:
+        return cls(entry.id, entry.title, collection.name, status, file, error)
 
 
 @dataclass(frozen=True)
@@ -65,27 +77,28 @@ class Jobs:
         if isinstance(resolved, Playlist):
             raise UnsupportedSubmissionError("Playlists are not supported yet.")
         singles = self._library.singles()
-        return Job(url=url, videos=(self._download(singles, resolved.video),))
+        return Job(url=url, videos=(self._fetch_into(singles, resolved.video),))
 
-    def _download(self, collection: Collection, entry: VideoEntry) -> JobVideo:
+    def _fetch_into(self, collection: Collection, entry: VideoEntry) -> JobVideo:
+        """Bring one video into `collection`, unless its file is already there."""
         existing = collection.find(entry.id)
         if existing is not None:
-            return JobVideo(entry.id, entry.title, collection.name, "done", existing.file)
+            return JobVideo.of(entry, collection, "done", file=existing.file)
         settings = self._settings()
         options = DownloadOptions(
             max_height=settings.max_resolution, connections=settings.connections_per_video
         )
-        work_dir = collection.work_dir(entry.id)
         try:
+            work_dir = collection.work_dir(entry.id)
             downloaded = self._video_source.download(entry.id, work_dir, options, _ignore)
-        except VideoSourceError as exc:
+            video = collection.add(entry, downloaded.file)
+        except (VideoSourceError, NewerMetadataError) as exc:
             collection.discard_work(entry.id)
-            return JobVideo(entry.id, entry.title, collection.name, "failed", error=str(exc))
+            return JobVideo.of(entry, collection, "failed", error=str(exc))
         except BaseException:
             collection.discard_work(entry.id)
             raise
-        video = collection.add(entry, downloaded.file)
-        return JobVideo(entry.id, entry.title, collection.name, "done", video.file)
+        return JobVideo.of(entry, collection, "done", file=video.file)
 
 
 def _ignore(_: float) -> None:

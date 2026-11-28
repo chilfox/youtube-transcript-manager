@@ -6,8 +6,9 @@ that need them arrive.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from youtube_transcript_manager.adapters import (
@@ -20,11 +21,21 @@ from youtube_transcript_manager.adapters import (
     VideoDetails,
     VideoEntry,
     VideoSourceError,
+    watch_url,
 )
 
 
-def watch_url(video_id: str) -> str:
-    return f"https://www.youtube.com/watch?v={video_id}"
+@dataclass(frozen=True)
+class Placeholder:
+    """What a fake download wrote into its MP4: which video, and how it was asked for."""
+
+    video_id: str
+    max_height: int
+    connections: int
+
+    @classmethod
+    def read(cls, file: Path) -> Placeholder:
+        return cls(**json.loads(file.read_text()))
 
 
 @dataclass
@@ -40,10 +51,6 @@ class FakeVideo:
     def url(self) -> str:
         return watch_url(self.id)
 
-    @property
-    def content(self) -> bytes:
-        return f"fake mp4 of {self.id}".encode()
-
     def details(self) -> VideoDetails:
         return VideoDetails(
             id=self.id,
@@ -53,19 +60,12 @@ class FakeVideo:
         )
 
 
-@dataclass(frozen=True)
-class DownloadCall:
-    video_id: str
-    options: DownloadOptions
-
-
 @dataclass
 class FakeVideoSource:
     """Scripted YouTube: videos are registered by id and resolved from their watch URL.
-    Downloads write a placeholder MP4 whose content names the video."""
+    Downloads write a placeholder MP4 (see `Placeholder`) recording what was asked for."""
 
     videos: dict[str, FakeVideo] = field(default_factory=dict)
-    downloads: list[DownloadCall] = field(default_factory=list)
 
     def add_video(self, video_id: str, title: str, *, failure: str | None = None) -> FakeVideo:
         video = FakeVideo(video_id, title, failure=failure)
@@ -89,13 +89,13 @@ class FakeVideoSource:
         on_progress: Callable[[float], None],
     ) -> DownloadedVideo:
         video = self._video(video_id)
-        self.downloads.append(DownloadCall(video_id, options))
         if video.failure is not None:
-            (work_dir / "video.f136.mp4.part").write_bytes(video.content[:4])
+            (work_dir / "video.f136.mp4.part").write_bytes(b"half")
             raise VideoSourceError(video.failure)
         on_progress(0.5)
         file = work_dir / "video.mp4"
-        file.write_bytes(video.content)
+        placeholder = Placeholder(video_id, options.max_height, options.connections)
+        file.write_text(json.dumps(asdict(placeholder)))
         on_progress(1.0)
         return DownloadedVideo(file=file, details=video.details())
 

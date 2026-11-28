@@ -45,7 +45,7 @@ Each Collection is a folder under the library root. Videos submitted on their ow
 `Singles`, named by their title. Characters that file names can't contain are replaced with
 full-width lookalikes (`:` becomes `：`), and two videos with the same title get distinct names
 (`Title.mp4`, `Title (2).mp4`). Each Collection keeps its metadata in a hidden
-`.ytm-collection.json`; unfinished downloads live in a hidden `.partial` folder and only appear
+`.ytm-collection.json` (see `docs/adr/0004-collection-metadata-format.md`); unfinished downloads live in a hidden `.partial` folder and only appear
 once complete. Videos and Collections you add or remove in Finder show up in the dashboard.
 
 ## Upgrading yt-dlp

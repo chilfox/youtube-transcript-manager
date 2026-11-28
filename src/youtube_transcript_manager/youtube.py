@@ -28,15 +28,12 @@ from youtube_transcript_manager.adapters import (
     VideoDetails,
     VideoEntry,
     VideoSourceError,
+    watch_url,
 )
 
 _log = logging.getLogger(__name__)
 
 Info = dict[str, Any]
-
-
-def watch_url(video_id: str) -> str:
-    return f"https://www.youtube.com/watch?v={video_id}"
 
 
 def playlist_url(playlist_id: str) -> str:

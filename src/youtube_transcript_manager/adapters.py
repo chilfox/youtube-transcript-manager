@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Protocol
 
 
+def watch_url(video_id: str) -> str:
+    """The canonical YouTube watch URL of a video."""
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
 @dataclass(frozen=True)
 class VideoEntry:
     """One video a URL resolved to. `index` is its 1-based playlist position, or None for a
@@ -88,7 +93,9 @@ class VideoSource(Protocol):
     """YouTube, as the rest of the tool sees it (yt-dlp in production)."""
 
     def resolve(self, url: str) -> SingleVideo | Playlist:
-        """Resolve a URL into one video or a playlist with its entries in order."""
+        """Resolve a URL into one video or a playlist with its entries in order. Entries
+        carry no language or Subtitle tracks; those come from `probe()` or `download()`
+        (docs/adr/0002)."""
         ...
 
     def probe(self, video_id: str) -> VideoDetails:

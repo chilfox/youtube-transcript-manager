@@ -12,8 +12,9 @@ Layout::
 
 Every non-hidden folder under the root is a Collection, and every non-hidden video file
 directly inside it is a video, so whatever is added or removed in Finder shows up on the
-next listing. The metadata adds what files can't say (YouTube ids, titles, source URLs);
-hidden entries (metadata, unfinished downloads) are never listed.
+next listing. A video is identified by its file name (docs/adr/0001). The metadata adds
+what files can't say (YouTube ids, titles, source URLs; its format rules are in
+docs/adr/0004); hidden entries (metadata, unfinished downloads) are never listed.
 """
 
 from __future__ import annotations
@@ -27,10 +28,10 @@ import tempfile
 import threading
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -45,14 +46,30 @@ VIDEO_SUFFIXES = frozenset({".mp4", ".m4v", ".mov", ".mkv", ".webm"})
 # collision marker like " (12)" and the longest sibling suffix (".mp4", ".srt", ...).
 _MAX_STEM_BYTES = 255 - len(" (999)") - len(".partial")
 
-CollectionKind = Literal["singles", "playlist", "folder"]
+# "singles": the Singles Collection. "linked": its metadata remembers the YouTube playlist
+# it came from. "unlinked": any other folder, e.g. one made in Finder.
+CollectionKind = Literal["singles", "linked", "unlinked"]
 TranscriptSource = Literal["youtube", "speech_model"]
+METADATA_FORMAT: Final = 1
 
 
-class VideoRecord(BaseModel):
+class _Document(BaseModel):
+    # Fields written by a later version are kept on rewrite rather than dropped.
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+
+class PlaylistOrigin(_Document):
+    """The YouTube playlist a linked Collection came from. Matched by `id`, so a playlist
+    renamed on YouTube still maps to the same Collection."""
+
+    id: str
+    title: str
+    # The canonical playlist URL, used to update the Collection.
+    url: str
+
+
+class VideoRecord(_Document):
     """What the metadata remembers about one downloaded video."""
-
-    model_config = ConfigDict(frozen=True)
 
     id: str
     title: str
@@ -63,25 +80,21 @@ class VideoRecord(BaseModel):
     # File name of the video inside the Collection; its Transcript shares the stem.
     file: str
     downloaded_at: datetime
-    # Where the video's Transcript came from; None until it has one.
+    # Where the video's Transcript came from. Only meaningful while the `.srt` exists.
     transcript_source: TranscriptSource | None = None
 
 
-class CollectionMetadata(BaseModel):
+class CollectionMetadata(_Document):
     """The per-Collection metadata document, persisted in the user's library.
 
-    `format` is bumped on incompatible changes so old libraries can be migrated. For a
-    playlist, `source_url`, `playlist_id` and `playlist_title` identify where it came from
-    (matched by id, so a renamed playlist maps to the same Collection). Singles has none;
-    each video carries its own `url`.
+    `format` is bumped on incompatible changes. A document with a higher `format` was
+    written by a newer version of the tool: it is ignored when listing and never
+    overwritten. Unknown fields are preserved. `playlist` is None for Singles.
     """
 
-    format: Literal[1] = 1
-    kind: Literal["singles", "playlist"]
-    source_url: str | None = None
-    playlist_id: str | None = None
-    playlist_title: str | None = None
-    videos: list[VideoRecord] = []
+    format: Literal[1] = METADATA_FORMAT
+    playlist: PlaylistOrigin | None = None
+    videos: tuple[VideoRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,9 +106,10 @@ class CollectionSummary:
 
 @dataclass(frozen=True)
 class LibraryVideo:
-    """A video file in a Collection. `file` (its name) identifies it within the Collection.
-    YouTube facts are None for videos the tool did not download (e.g. added in Finder);
-    `added_at` is the download time, or the file's modification time for those."""
+    """A video file in a Collection. `file` (its name) identifies it within the Collection;
+    `video_id` is its YouTube id when known. YouTube facts are None for videos the tool did
+    not download (e.g. added in Finder); `added_at` is the download time, or the file's
+    modification time for those. Transcript state comes from the `.srt` next to the video."""
 
     file: str
     title: str
@@ -103,11 +117,18 @@ class LibraryVideo:
     url: str | None
     index: int | None
     added_at: datetime
+    has_transcript: bool
+    transcript_source: TranscriptSource | None
     path: Path
 
 
 class NotFoundError(Exception):
     """No such Collection or video in the current library."""
+
+
+class NewerMetadataError(Exception):
+    """The Collection's metadata was written by a newer version of the tool, so this one
+    must not change it. `str()` is a reason meant for the user."""
 
 
 def sanitize_title(title: str) -> str:
@@ -195,9 +216,9 @@ class Collection:
 
     def videos(self) -> list[LibraryVideo]:
         """Videos in display order: Singles newest first, others by playlist position."""
-        records = {r.file: r for r in self._metadata().videos}
+        records = {r.file: r for r in self._load().metadata.videos}
         videos = [_video(path, records.get(path.name)) for path in self._video_files()]
-        if self._kind() == "singles":
+        if self.name == SINGLES:
             return sorted(videos, key=lambda v: v.added_at, reverse=True)
         return sorted(videos, key=lambda v: (v.index is None, v.index or 0, v.file.casefold()))
 
@@ -213,7 +234,9 @@ class Collection:
         return next((v for v in self.videos() if v.video_id == video_id), None)
 
     def work_dir(self, video_id: str) -> Path:
-        """A fresh, empty hidden folder to download `video_id` into."""
+        """A fresh, empty hidden folder to download `video_id` into. Raises
+        NewerMetadataError if the Collection cannot take new videos."""
+        self._load().check_writable()
         work = self._path / WORK_DIRNAME / video_id
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
@@ -227,8 +250,12 @@ class Collection:
 
     def add(self, entry: VideoEntry, downloaded: Path) -> LibraryVideo:
         """Move a finished download into the Collection under a fresh, collision-free name
-        and record it in the metadata. The rename is atomic, so the video appears whole."""
+        and record it in the metadata. The rename is atomic, so the video appears whole.
+        Raises NewerMetadataError (leaving `downloaded` in place) if the metadata is from a
+        newer version."""
         with self._lock:
+            stored = self._load()
+            stored.check_writable()
             stem = self._free_stem(_stem_for(entry))
             target = self._path / f"{stem}{downloaded.suffix.lower()}"
             downloaded.replace(target)
@@ -240,16 +267,18 @@ class Collection:
                 file=target.name,
                 downloaded_at=datetime.now(UTC),
             )
-            metadata = self._metadata()
+            metadata = stored.metadata
             kept = [r for r in metadata.videos if r.id != entry.id and r.file != target.name]
-            self._write_metadata(metadata.model_copy(update={"videos": [*kept, record]}))
+            if stored.state == "unreadable":
+                self._set_aside_unreadable()
+            self._write(metadata.model_copy(update={"videos": (*kept, record)}))
         self.discard_work(entry.id)
         return _video(target, record)
 
     def _kind(self) -> CollectionKind:
         if self.name == SINGLES:
             return "singles"
-        return "playlist" if self._metadata_path.exists() else "folder"
+        return "linked" if self._load().metadata.playlist is not None else "unlinked"
 
     def _video_files(self) -> list[Path]:
         return [
@@ -273,29 +302,59 @@ class Collection:
     def _metadata_path(self) -> Path:
         return self._path / METADATA_FILENAME
 
-    def _metadata(self) -> CollectionMetadata:
-        """The stored metadata, or empty metadata if there is none or it is unreadable."""
+    def _load(self) -> _Stored:
+        """The stored metadata. When it is absent, unreadable or from a newer version,
+        listings proceed as if there were none."""
         try:
-            return CollectionMetadata.model_validate_json(self._metadata_path.read_bytes())
-        except (OSError, ValidationError):
-            return CollectionMetadata(kind="singles" if self.name == SINGLES else "playlist")
+            raw = self._metadata_path.read_bytes()
+        except FileNotFoundError:
+            return _Stored("absent")
+        except OSError:
+            return _Stored("unreadable")
+        try:
+            document = json.loads(raw)
+        except ValueError:
+            return _Stored("unreadable")
+        version = document.get("format") if isinstance(document, dict) else None
+        if isinstance(version, int) and not isinstance(version, bool) and version > METADATA_FORMAT:
+            return _Stored("newer")
+        try:
+            return _Stored("ok", CollectionMetadata.model_validate(document))
+        except ValidationError:
+            return _Stored("unreadable")
 
-    def _write_metadata(self, metadata: CollectionMetadata) -> None:
+    def _set_aside_unreadable(self) -> None:
+        """Keep an unreadable document aside rather than silently overwriting it."""
         path = self._metadata_path
-        if path.exists() and not _readable(path):
-            # Keep an unreadable document aside rather than silently overwriting it.
-            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-            path.replace(path.with_name(f"{path.name}.unreadable-{stamp}"))
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        path.replace(path.with_name(f"{path.name}.unreadable-{stamp}"))
+
+    def _write(self, metadata: CollectionMetadata) -> None:
         document = metadata.model_dump(mode="json")
         fd, tmp = tempfile.mkstemp(dir=self._path, prefix=f"{METADATA_FILENAME}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(document, f, indent=2, ensure_ascii=False)
                 f.write("\n")
-            Path(tmp).replace(path)
+            Path(tmp).replace(self._metadata_path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+
+
+@dataclass(frozen=True)
+class _Stored:
+    """The result of reading a Collection's metadata document."""
+
+    state: Literal["absent", "ok", "unreadable", "newer"]
+    metadata: CollectionMetadata = field(default_factory=CollectionMetadata)
+
+    def check_writable(self) -> None:
+        if self.state == "newer":
+            raise NewerMetadataError(
+                "This Collection was last written by a newer version of the tool; "
+                "update the tool to add videos to it."
+            )
 
 
 def _stem_for(entry: VideoEntry) -> str:
@@ -304,6 +363,7 @@ def _stem_for(entry: VideoEntry) -> str:
 
 
 def _video(path: Path, record: VideoRecord | None) -> LibraryVideo:
+    has_transcript = path.with_suffix(".srt").is_file()
     if record is None:
         return LibraryVideo(
             file=path.name,
@@ -312,6 +372,8 @@ def _video(path: Path, record: VideoRecord | None) -> LibraryVideo:
             url=None,
             index=None,
             added_at=datetime.fromtimestamp(path.stat().st_mtime, UTC),
+            has_transcript=has_transcript,
+            transcript_source=None,
             path=path,
         )
     return LibraryVideo(
@@ -321,16 +383,10 @@ def _video(path: Path, record: VideoRecord | None) -> LibraryVideo:
         url=record.url,
         index=record.index,
         added_at=record.downloaded_at,
+        has_transcript=has_transcript,
+        transcript_source=record.transcript_source if has_transcript else None,
         path=path,
     )
-
-
-def _readable(path: Path) -> bool:
-    try:
-        CollectionMetadata.model_validate_json(path.read_bytes())
-    except (OSError, ValidationError):
-        return False
-    return True
 
 
 def _remove_if_empty(folder: Path) -> None:
