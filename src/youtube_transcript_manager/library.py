@@ -248,6 +248,11 @@ class Collection:
     def path(self) -> Path:
         return self._path
 
+    @property
+    def root(self) -> Path:
+        """The library root this Collection is in."""
+        return self._path.parent
+
     def summary(self) -> CollectionSummary:
         return CollectionSummary(self.name, self._kind(), len(self._video_files()))
 

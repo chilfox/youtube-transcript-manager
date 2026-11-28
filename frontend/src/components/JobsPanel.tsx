@@ -23,8 +23,9 @@ import {
 } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
-import { retryVideo, type Job, type JobVideo, type VideoStatus } from '@/lib/api'
+import { getSettings, retryVideo, type Job, type JobVideo, type VideoStatus } from '@/lib/api'
 import { isFinished, useJobs } from '@/lib/jobs'
+import { useRefreshing } from '@/lib/useRefreshing'
 import { cn } from '@/lib/utils'
 
 const STATUS: Record<VideoStatus, { label: string; icon: typeof Clock; className: string }> = {
@@ -145,18 +146,30 @@ function summary(job: Job): string {
   return parts.join(' · ')
 }
 
-function CollectionLink({ name }: { name: string }) {
+/**
+ * Where a Job puts its videos. A Job keeps working in the library root it was posted in,
+ * so once the root has changed its Collection is named with that root, not linked: the
+ * library shown is the new root's.
+ */
+function JobCollection({ job, libraryRoot }: { job: Job; libraryRoot: string | null }) {
+  if (libraryRoot !== null && job.library_root !== libraryRoot) {
+    return (
+      <span title={`${job.collection} in ${job.library_root}`}>
+        {job.collection} in {job.library_root}
+      </span>
+    )
+  }
   return (
     <Link
-      to={`/collections/${encodeURIComponent(name)}`}
-      className="truncate underline-offset-4 hover:text-foreground hover:underline"
+      to={`/collections/${encodeURIComponent(job.collection)}`}
+      className="underline-offset-4 hover:text-foreground hover:underline"
     >
-      {name}
+      {job.collection}
     </Link>
   )
 }
 
-function JobItem({ job }: { job: Job }) {
+function JobItem({ job, libraryRoot }: { job: Job; libraryRoot: string | null }) {
   const finished = job.videos.every(isFinished)
   // Open while there is something to watch or retry.
   const [open, setOpen] = useState(!finished || job.videos.some((v) => v.status === 'failed'))
@@ -173,7 +186,7 @@ function JobItem({ job }: { job: Job }) {
               {video.title}
             </span>
             <span className="truncate text-sm text-muted-foreground">
-              Into <CollectionLink name={job.collection} />
+              Into <JobCollection job={job} libraryRoot={libraryRoot} />
             </span>
           </span>
           <VideoStatusLabel video={video} />
@@ -218,7 +231,7 @@ function JobItem({ job }: { job: Job }) {
             ))}
           </ul>
           <p className="mt-1 text-sm text-muted-foreground">
-            Into <CollectionLink name={job.collection} />
+            Into <JobCollection job={job} libraryRoot={libraryRoot} />
           </p>
         </>
       )}
@@ -229,6 +242,8 @@ function JobItem({ job }: { job: Job }) {
 /** Every Job since the tool started, newest first, updated live. */
 export function JobsPanel() {
   const { jobs, connected, seq } = useJobs()
+  const [settings] = useRefreshing(getSettings)
+  const libraryRoot = settings.state === 'ready' ? settings.value.library_root : null
   if (jobs.length === 0) return null
   const active = jobs.filter((job) => !job.videos.every(isFinished)).length
 
@@ -255,7 +270,7 @@ export function JobsPanel() {
       <CardContent>
         <ul className="-my-3 divide-y" aria-label="Jobs">
           {[...jobs].reverse().map((job) => (
-            <JobItem key={job.id} job={job} />
+            <JobItem key={job.id} job={job} libraryRoot={libraryRoot} />
           ))}
         </ul>
       </CardContent>

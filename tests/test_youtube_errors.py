@@ -1,8 +1,9 @@
 """The real Video source's failures, as the user reads them: yt-dlp's errors become a
 reason that says whether the video is out of reach or the problem is temporary.
 
-These check the adapter's translation of the messages yt-dlp is known to raise (see
-docs/agents/yt-dlp.md), which the fake Video source cannot exercise."""
+These check the adapter's translation of the messages yt-dlp is known to raise, which
+the fake Video source cannot exercise: a recorded exception to testing only at the HTTP
+seam (docs/adr/0006)."""
 
 from __future__ import annotations
 
@@ -59,6 +60,16 @@ def _download_error(message: str, cause: Exception | None = None) -> DownloadErr
         (
             "This video is unavailable",
             "This video has been removed or is unavailable.",
+            "unavailable",
+        ),
+        (
+            "The playlist does not exist.",
+            "This playlist does not exist or is private.",
+            "unavailable",
+        ),
+        (
+            "This playlist is private",
+            "This playlist does not exist or is private.",
             "unavailable",
         ),
         (

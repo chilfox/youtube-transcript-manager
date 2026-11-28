@@ -64,6 +64,49 @@ def test_changing_the_library_root_shows_the_new_roots_contents_and_keeps_the_ol
     assert not (harness.singles / "New lecture.mp4").exists()
 
 
+def test_a_job_running_when_the_library_root_changes_finishes_in_its_original_root(
+    harness: Harness, tmp_path: Path
+) -> None:
+    video = harness.video_source.add_video("aaaaaaaaaaa", "Lecture")
+    gate = harness.video_source.hold(video.id)
+    job = harness.start(video.url)
+    harness.wait_for(lambda: harness.statuses(job) == ["downloading"], "the download")
+    new_root = tmp_path / "new library"
+
+    harness.change_settings(library_root=str(new_root))
+    gate.open()
+
+    finished = harness.wait_until_finished(job)
+    assert (finished["collection"], finished["library_root"]) == (
+        "Singles",
+        str(harness.default_library_root),
+    )
+    assert finished["videos"][0]["status"] == "done"
+    assert visible_files(harness.singles) == ["Lecture.mp4", "Lecture.srt"]
+    assert not new_root.exists()
+    # A Job started afterwards works in the new root.
+    assert harness.download("bbbbbbbbbbb", "Later")["library_root"] == str(new_root)
+
+
+def test_a_video_retried_after_the_library_root_changed_goes_to_its_jobs_original_root(
+    harness: Harness, tmp_path: Path
+) -> None:
+    video = harness.video_source.add_video("aaaaaaaaaaa", "Lecture", failure="Network down")
+    job = harness.submit(video.url)
+    video.failure = None
+    new_root = tmp_path / "new library"
+    harness.change_settings(library_root=str(new_root))
+
+    retried = harness.client.post(f"/api/jobs/{job['id']}/videos/0/retry")
+
+    assert retried.status_code == 200
+    [result] = harness.wait_until_finished(job)["videos"]
+    assert (result["status"], result["file"]) == ("done", "Lecture.mp4")
+    assert visible_files(harness.singles) == ["Lecture.mp4", "Lecture.srt"]
+    assert not new_root.exists()
+    assert harness.client.get("/api/collections").json() == []
+
+
 def test_videos_and_collections_changed_in_finder_show_up_on_the_next_listing(
     harness: Harness, client: TestClient
 ) -> None:

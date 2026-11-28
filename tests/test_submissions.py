@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.conftest import Harness
+from youtube_transcript_manager.adapters import VideoSourceError
 
 NOT_YOUTUBE = "Not a YouTube URL. Paste the link to a YouTube video or playlist."
 UNSUPPORTED_PAGE = (
@@ -148,3 +149,36 @@ def test_a_finished_jobs_url_starts_a_new_job(harness: Harness) -> None:
     second = harness.start(video.url)
 
     assert (second["id"] != first["id"], second["notice"]) == (True, None)
+
+
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [
+        (VideoSourceError("Could not reach YouTube (a network problem).", "temporary"), 503),
+        (VideoSourceError("This playlist does not exist or is private.", "unavailable"), 422),
+        (VideoSourceError("Unsupported URL", "error"), 422),
+    ],
+)
+def test_a_url_that_cannot_be_resolved_says_whether_trying_again_could_help(
+    harness: Harness, failure: VideoSourceError, status: int
+) -> None:
+    harness.video_source.resolve_failure = failure
+
+    response = harness.client.post("/api/jobs", json={"url": "https://youtu.be/aaaaaaaaaaa"})
+
+    assert response.status_code == status
+    assert response.json() == {"detail": str(failure), "failure": failure.kind}
+    assert harness.client.get("/api/jobs").json() == []
+
+
+def test_a_url_that_could_not_be_resolved_for_now_starts_its_job_when_submitted_again(
+    harness: Harness,
+) -> None:
+    video = harness.video_source.add_video("aaaaaaaaaaa", "Lecture")
+    harness.video_source.resolve_failure = VideoSourceError("Could not reach YouTube.", "temporary")
+    assert harness.client.post("/api/jobs", json={"url": video.url}).status_code == 503
+    harness.video_source.resolve_failure = None
+
+    job = harness.submit(video.url)
+
+    assert job["videos"][0]["status"] == "done"

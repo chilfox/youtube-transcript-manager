@@ -23,6 +23,7 @@ from youtube_transcript_manager.jobs import (
     Jobs,
     NotRetryableError,
     Submitted,
+    UnresolvedSubmissionError,
     UnsupportedSubmissionError,
 )
 from youtube_transcript_manager.library import (
@@ -108,6 +109,12 @@ def create_app(
     @app.exception_handler(UnsupportedSubmissionError)
     async def unsupported(_: Request, exc: UnsupportedSubmissionError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(UnresolvedSubmissionError)
+    async def unresolved(_: Request, exc: UnresolvedSubmissionError) -> JSONResponse:
+        # A temporary failure is the server's to recover from, not a bad URL.
+        status = 503 if exc.kind == "temporary" else 422
+        return JSONResponse(status_code=status, content={"detail": str(exc), "failure": exc.kind})
 
     @app.exception_handler(NotRetryableError)
     async def not_retryable(_: Request, exc: NotRetryableError) -> JSONResponse:

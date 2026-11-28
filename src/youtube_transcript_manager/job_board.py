@@ -22,8 +22,9 @@ from youtube_transcript_manager.adapters import FailureKind
 
 _log = logging.getLogger(__name__)
 
-# queued: waiting for a download slot. downloading: `progress` holds the percentage.
-# downloaded: in its Collection, waiting for a transcription worker. transcribing: its
+# queued: waiting for a download slot (or for another Job working on the same video).
+# downloading: `progress` holds the percentage. downloaded: in its Collection, waiting for
+# its Transcript (a Subtitle track lookup or a transcription worker). transcribing: its
 # Transcript is being made. done / failed: finished; `error` says why a video failed.
 VideoStatus = Literal["queued", "downloading", "downloaded", "transcribing", "done", "failed"]
 
@@ -54,6 +55,8 @@ class Job:
     # The playlist's title, or the video's for a video submitted on its own.
     title: str
     collection: str
+    # The library root the Job works in: the one when it was posted, even if it has changed.
+    library_root: str
     submitted_at: datetime
     videos: tuple[JobVideo, ...]
 
@@ -104,7 +107,14 @@ class JobBoard:
         self._next_subscriber = 0
         self._closed = False
 
-    def add(self, url: str | None, title: str, collection: str, videos: list[JobVideo]) -> Job:
+    def add(
+        self,
+        url: str | None,
+        title: str,
+        collection: str,
+        library_root: str,
+        videos: list[JobVideo],
+    ) -> Job:
         """Post a new Job with its videos queued."""
         with self._lock:
             self._last_job_id += 1
@@ -113,6 +123,7 @@ class JobBoard:
                 url=url,
                 title=title,
                 collection=collection,
+                library_root=library_root,
                 submitted_at=datetime.now(UTC),
                 videos=tuple(videos),
             )

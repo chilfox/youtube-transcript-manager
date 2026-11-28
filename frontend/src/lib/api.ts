@@ -13,18 +13,30 @@ export interface Settings {
 
 export type SettingsField = keyof Settings
 
-/** An API call failed. `fields` holds per-field messages when the server rejected input. */
+/**
+ * An API call failed. `fields` holds per-field messages when the server rejected input;
+ * `failure` says why YouTube could not be asked, when that was the reason.
+ */
 export class ApiError extends Error {
   readonly status: number
   readonly fields: Partial<Record<string, string>>
+  readonly failure: FailureKind | null
 
-  constructor(status: number, message: string, fields: Partial<Record<string, string>> = {}) {
+  constructor(
+    status: number,
+    message: string,
+    fields: Partial<Record<string, string>> = {},
+    failure: FailureKind | null = null,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.fields = fields
+    this.failure = failure
   }
 }
+
+const FAILURE_KINDS: readonly unknown[] = ['unavailable', 'temporary', 'error'] satisfies FailureKind[]
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
@@ -38,13 +50,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const body: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    const { detail, fields } = (body ?? {}) as { detail?: unknown; fields?: unknown }
+    const { detail, fields, failure } = (body ?? {}) as {
+      detail?: unknown
+      fields?: unknown
+      failure?: unknown
+    }
     throw new ApiError(
       response.status,
       typeof detail === 'string' ? detail : `Request failed (${response.status})`,
       typeof fields === 'object' && fields !== null
         ? (fields as Partial<Record<string, string>>)
         : {},
+      FAILURE_KINDS.includes(failure) ? (failure as FailureKind) : null,
     )
   }
   return body as T
@@ -125,6 +142,8 @@ export interface Job {
   /** The playlist's title, or the video's for a video submitted on its own. */
   title: string
   collection: string
+  /** The library root the Job works in: the one when it was posted, even if it has changed. */
+  library_root: string
   submitted_at: string
   videos: JobVideo[]
 }

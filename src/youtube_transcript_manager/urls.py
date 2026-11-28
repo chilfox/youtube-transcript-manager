@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 from youtube_transcript_manager.adapters import playlist_url, watch_url
@@ -41,6 +42,15 @@ class UnsupportedUrlError(Exception):
 
 
 @dataclass(frozen=True)
+class Target:
+    """What a Job of a URL works on, the same for every form of the URL: one YouTube
+    video or one playlist, by its id."""
+
+    kind: Literal["video", "playlist"]
+    id: str
+
+
+@dataclass(frozen=True)
 class YouTubeUrl:
     """A video, a playlist, or a playlist opened at one of its videos (which counts as the
     playlist)."""
@@ -49,12 +59,11 @@ class YouTubeUrl:
     playlist_id: str | None
 
     @property
-    def target(self) -> tuple[str, str]:
-        """What a Job of this URL works on: the same for every form of the URL."""
+    def target(self) -> Target:
         if self.playlist_id is not None:
-            return "playlist", self.playlist_id
+            return Target("playlist", self.playlist_id)
         assert self.video_id is not None
-        return "video", self.video_id
+        return Target("video", self.video_id)
 
     @property
     def url(self) -> str:

@@ -273,7 +273,8 @@ _REASON_PREFIX = re.compile(r"^(?:ERROR:\s*)?(?:\[[^\]]+\]\s*)?(?:[\w-]{11}:\s*)
 
 _TRY_LATER = "Try again later."
 # yt-dlp's messages (lowercased substrings) and what they mean for the user, first match
-# wins: the bot check also says "sign in", so it comes before the sign-in cases.
+# wins: the bot check also says "sign in", so it comes before the sign-in cases. Each is
+# checked in tests/test_youtube_errors.py (docs/adr/0006).
 _KNOWN_FAILURES: tuple[tuple[tuple[str, ...], str, FailureKind], ...] = (
     (
         ("not a bot",),
@@ -286,6 +287,11 @@ _KNOWN_FAILURES: tuple[tuple[tuple[str, ...], str, FailureKind], ...] = (
         "temporary",
     ),
     (("private video",), "This video is private.", "unavailable"),
+    (
+        ("playlist does not exist", "playlist is private"),
+        "This playlist does not exist or is private.",
+        "unavailable",
+    ),
     (
         ("members-only", "channel's members", "channel members"),
         "This video is for channel members only.",

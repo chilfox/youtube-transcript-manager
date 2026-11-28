@@ -133,6 +133,33 @@ def test_a_resumed_video_gets_its_transcript_as_it_would_have_the_first_time(
     assert video["transcript_source"] == "youtube"
 
 
+def test_resumed_videos_wait_to_transcribe_without_taking_a_new_submissions_downloads(
+    harness: Harness,
+) -> None:
+    harness.change_settings(concurrent_downloads=2)
+    _without_transcripts(harness)
+    # Looking up the resumed videos' Subtitle tracks takes a while.
+    lookups = [harness.video_source.hold_probe(v) for v in ("aaaaaaaaaaa", "video000001")]
+    harness.restart()
+    resumed = harness.client.get("/api/jobs").json()
+    playlist = harness.video_source.add_playlist(
+        "PL456", "New course", [("new00000001", "New 1"), ("new00000002", "New 2")]
+    )
+    downloads = [harness.video_source.hold(v) for v in ("new00000001", "new00000002")]
+
+    submitted = harness.start(playlist.url)
+
+    harness.wait_for(
+        lambda: harness.statuses(submitted) == ["downloading", "downloading"],
+        "both new videos to download at once",
+    )
+    assert [harness.statuses(job) for job in resumed] == [["downloaded"], ["downloaded"]]
+    for gate in (*lookups, *downloads):
+        gate.open()
+    for job in (*resumed, submitted):
+        assert set(harness.statuses(harness.wait_until_finished(job))) == {"done"}
+
+
 def test_with_every_transcript_in_place_startup_queues_nothing(harness: Harness) -> None:
     harness.download("aaaaaaaaaaa", "Lecture")
 
@@ -154,6 +181,28 @@ def test_a_failed_resumed_transcription_can_be_retried(harness: Harness) -> None
     assert retried.status_code == 200
     assert harness.statuses(harness.wait_until_finished(singles)) == ["done"]
     assert visible_files(harness.singles) == ["Lecture.mp4", "Lecture.srt"]
+
+
+def test_a_resumed_video_deleted_in_finder_before_its_retry_fails_as_an_error(
+    harness: Harness,
+) -> None:
+    harness.singles.mkdir(parents=True)
+    (harness.singles / "Home movie.mp4").write_bytes(b"mine")
+    harness.transcriber.failure = "The speech model failed"
+    harness.restart()
+    [job] = harness.client.get("/api/jobs").json()
+    harness.wait_until_finished(job)
+    harness.transcriber.failure = None
+    (harness.singles / "Home movie.mp4").unlink()
+
+    assert harness.client.post(f"/api/jobs/{job['id']}/videos/0/retry").status_code == 200
+
+    [video] = harness.wait_until_finished(job)["videos"]
+    assert (video["status"], video["error"], video["failure"]) == (
+        "failed",
+        "The video is no longer in its Collection.",
+        "error",
+    )
 
 
 def test_submitting_a_video_that_is_being_resumed_waits_for_it_rather_than_redoing_it(

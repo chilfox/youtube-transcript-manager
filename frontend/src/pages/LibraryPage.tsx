@@ -1,4 +1,4 @@
-import { ChevronRight, CircleAlert, Info, RefreshCw } from 'lucide-react'
+import { ChevronRight, CircleAlert, Info, RefreshCw, WifiOff } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
@@ -22,8 +22,17 @@ function countLabel(count: number): string {
   return count === 1 ? '1 video' : `${count} videos`
 }
 
-/** What submitting the last URL said: why it was rejected, or that its Job was active. */
-type Outcome = { kind: 'rejected' | 'notice'; message: string } | null
+/**
+ * What submitting the last URL said: why it was rejected, that YouTube could not be asked
+ * for now (`unreachable`: submitting it again later should work), or that its Job was active.
+ */
+type Outcome = { kind: 'rejected' | 'unreachable' | 'notice'; message: string } | null
+
+const OUTCOME = {
+  rejected: { icon: CircleAlert, role: 'alert', className: 'text-destructive' },
+  unreachable: { icon: WifiOff, role: 'alert', className: 'text-amber-700 dark:text-amber-500' },
+  notice: { icon: Info, role: 'status', className: 'text-muted-foreground' },
+} as const
 
 function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
   const [url, setUrl] = useState('')
@@ -43,8 +52,11 @@ function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
       onSubmitted()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      // A rejected URL is the user's to fix, so it stays next to it.
-      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+      // A rejected URL is the user's to fix, and one YouTube could not be asked about is
+      // theirs to submit again, so both stay next to it.
+      if (error instanceof ApiError && error.failure === 'temporary') {
+        setOutcome({ kind: 'unreachable', message })
+      } else if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
         setOutcome({ kind: 'rejected', message })
       } else {
         toast.error(message)
@@ -79,30 +91,25 @@ function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
                 setOutcome(null)
               }}
             />
-            <Button type="submit" disabled={working || !url.trim()}>
-              {working ? 'Adding…' : 'Download'}
+            {/* Wide enough for every label, so the field does not shift. */}
+            <Button type="submit" className="w-24" disabled={working || !url.trim()}>
+              {working ? 'Adding…' : outcome?.kind === 'unreachable' ? 'Try again' : 'Download'}
             </Button>
           </div>
-          {outcome && (
-            <p
-              id="submit-outcome"
-              role={outcome.kind === 'rejected' ? 'alert' : 'status'}
-              className={cn(
-                'flex items-start gap-1.5 text-sm',
-                outcome.kind === 'rejected' ? 'text-destructive' : 'text-muted-foreground',
-              )}
-            >
-              {outcome.kind === 'rejected' ? (
-                <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-              ) : (
-                <Info className="mt-0.5 size-4 shrink-0" aria-hidden />
-              )}
-              {outcome.message}
-            </p>
-          )}
+          {outcome && <OutcomeMessage outcome={outcome} />}
         </form>
       </CardContent>
     </Card>
+  )
+}
+
+function OutcomeMessage({ outcome }: { outcome: NonNullable<Outcome> }) {
+  const { icon: Icon, role, className } = OUTCOME[outcome.kind]
+  return (
+    <p id="submit-outcome" role={role} className={cn('flex items-start gap-1.5 text-sm', className)}>
+      <Icon className="mt-0.5 size-4 shrink-0" aria-hidden />
+      {outcome.message}
+    </p>
   )
 }
 

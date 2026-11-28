@@ -100,6 +100,8 @@ class FakeVideo:
     # When set, the download reports `held_at` progress, then waits for the gate.
     gate: Gate | None = None
     held_at: float = 0.25
+    # When set, looking the video up (`probe`) waits for the gate.
+    probe_gate: Gate | None = None
     # When set, the download is a copy of this media file rather than a placeholder.
     media: Path | None = None
 
@@ -140,6 +142,8 @@ class FakeVideoSource:
     downloaded: list[str] = field(default_factory=list)
     # Every URL asked to be resolved, in order.
     resolved: list[str] = field(default_factory=list)
+    # When set, resolving any URL fails with this error.
+    resolve_failure: VideoSourceError | None = None
     in_flight: InFlight = field(default_factory=InFlight)
 
     def add_video(
@@ -168,6 +172,8 @@ class FakeVideoSource:
 
     def resolve(self, url: str) -> SingleVideo | Playlist:
         self.resolved.append(url)
+        if self.resolve_failure is not None:
+            raise self.resolve_failure
         # Like yt-dlp, a watch URL that carries `list=` resolves to the playlist.
         list_id = next(iter(parse_qs(urlsplit(url).query).get("list", [])), None)
         if list_id in self.playlists:
@@ -188,7 +194,10 @@ class FakeVideoSource:
         raise VideoSourceError(f"Nothing found at {url}")
 
     def probe(self, video_id: str) -> VideoDetails:
-        return self._video(video_id).details()
+        video = self._video(video_id)
+        if video.probe_gate is not None:
+            video.probe_gate.pass_through()
+        return video.details()
 
     def download(
         self,
@@ -204,6 +213,12 @@ class FakeVideoSource:
         """Make the download of `video_id` wait part-way until the returned gate opens."""
         gate = Gate()
         self.videos[video_id].gate = gate
+        return gate
+
+    def hold_probe(self, video_id: str) -> Gate:
+        """Make looking up `video_id` wait until the returned gate opens."""
+        gate = Gate()
+        self.videos[video_id].probe_gate = gate
         return gate
 
     def _download(

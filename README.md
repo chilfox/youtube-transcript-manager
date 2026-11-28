@@ -65,6 +65,9 @@ transcribing, done or failed (with the reason). The panel updates live as the wo
 
 Only YouTube video and playlist URLs are accepted (watch, `youtu.be`, Shorts and playlist
 links); anything else, such as a channel or a search, is rejected at once with a message.
+If YouTube cannot be asked what a URL points to for now (a network error, or YouTube
+limiting requests), the dashboard says so and offers to try again; a playlist or video that
+does not exist or is private is rejected like an unsupported URL.
 Submitting the URL of a Job that is still running (in any of its forms, or pressing
 **Update** on its Collection) starts nothing new: the dashboard says the Job is already in
 progress.
@@ -78,15 +81,21 @@ it had succeeded the first time.
 
 Jobs are not kept across restarts, but nothing is lost: on startup the tool removes what
 interrupted downloads left behind and transcribes every video in the library that has no
-Transcript (including videos added in Finder), one Job per Collection.
+Transcript (including videos added in Finder), one Job per Collection. These videos only
+wait for their Transcripts, so they never hold up downloads you submit meanwhile.
+
+A Job keeps working in the library root it started in. If you change the root while it runs
+(or retry one of its videos later), its videos still go to its Collection under the old root,
+and the Jobs panel names that root.
 
 Jobs run in the background and share the same workers, first come first served. Up to
 "concurrent downloads" videos download at once, each split across "connections per video"
 connections. As soon as a video is downloaded it moves on to transcription, so later videos
-keep downloading meanwhile. Up to "transcription workers" videos are transcribed at once; each
-worker is a separate process that loads the speech model (about 3 GB of memory) once and keeps
-it for the next video, so raise this only if you have the memory. Lowering it stops each
-surplus worker as soon as it finishes its video. A worker that crashes, or gives no result
+keep downloading meanwhile. Looking up a video's YouTube subtitle track takes no download
+slot either (at most two lookups run at once). Up to "transcription workers" videos are
+transcribed at once; each worker is a separate process that loads the speech model (about
+3 GB of memory) once and keeps it for the next video, so raise this only if you have the
+memory. Lowering it stops each surplus worker as soon as it finishes its video. A worker that crashes, or gives no result
 for longer than the video's own duration plus 10 minutes (Breeze normally needs about a
 sixteenth of it), fails that video and is replaced by a fresh one. Changed settings apply
 to work that starts afterwards; nothing needs a restart.
