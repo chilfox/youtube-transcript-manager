@@ -7,8 +7,8 @@ Layout::
             .ytm-collection.json      Collection metadata (see `CollectionMetadata`)
             .partial/<video id>/      work folder of an unfinished download
             Title.mp4
-        <Playlist title>/
-            ...
+        <Playlist title>/             a Linked Collection, found again by playlist id
+            001 - Title.mp4           numbered by playlist position
 
 Every non-hidden folder under the root is a Collection, and every non-hidden video file
 directly inside it is a video, so whatever is added or removed in Finder shows up on the
@@ -35,7 +35,7 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from youtube_transcript_manager.adapters import VideoEntry
+from youtube_transcript_manager.adapters import Playlist, VideoEntry
 
 SINGLES = "Singles"
 METADATA_FILENAME = ".ytm-collection.json"
@@ -198,6 +198,29 @@ class Library:
         path.mkdir(parents=True, exist_ok=True)
         return Collection(path, self._lock)
 
+    def linked(self, playlist: Playlist) -> Collection:
+        """The Linked Collection of `playlist`, created if needed. An existing one is found
+        by playlist id, whatever its folder is called, and keeps its folder name; its
+        recorded playlist title and URL are brought up to date. A new one is named after
+        the sanitised playlist title, never taking the name of another Collection (Singles
+        included). Raises NewerMetadataError if the found Collection cannot be updated."""
+        origin = PlaylistOrigin(id=playlist.id, title=playlist.title, url=playlist.url)
+        root = self._root()
+        with self._lock:
+            for path in root.iterdir() if root.is_dir() else ():
+                if not path.is_dir() or path.name.startswith(".") or path.name == SINGLES:
+                    continue
+                collection = Collection(path, self._lock)
+                if collection.remembers(playlist.id):
+                    collection._link(origin)
+                    return collection
+            root.mkdir(parents=True, exist_ok=True)
+            path = root / _free_name(root, sanitize_title(playlist.title))
+            path.mkdir()
+            collection = Collection(path, self._lock)
+            collection._link(origin)
+            return collection
+
 
 class Collection:
     """One Collection folder. Obtained from `Library`; pinned to its folder, so work in
@@ -224,14 +247,18 @@ class Collection:
 
     def video(self, file: str) -> LibraryVideo:
         """The video whose file name is `file` (as listed). Raises NotFoundError."""
-        for video in self.videos():
-            if video.file == file:
-                return video
-        raise NotFoundError(f"No video {file!r} in {self.name}")
+        # Matched against the folder's entries, so `file` can never name a path elsewhere.
+        if not self._is_video_file(file):
+            raise NotFoundError(f"No video {file!r} in {self.name}")
+        record = next((r for r in self._load().metadata.videos if r.file == file), None)
+        return _video(self._path / file, record)
 
     def find(self, video_id: str) -> LibraryVideo | None:
         """The downloaded video with this YouTube id, if its file is still here."""
-        return next((v for v in self.videos() if v.video_id == video_id), None)
+        record = next((r for r in self._load().metadata.videos if r.id == video_id), None)
+        if record is None or not self._is_video_file(record.file):
+            return None
+        return _video(self._path / record.file, record)
 
     def work_dir(self, video_id: str) -> Path:
         """A fresh, empty hidden folder to download `video_id` into. Raises
@@ -295,19 +322,44 @@ class Collection:
                 self._write(metadata.model_copy(update={"videos": videos}))
         return self.video(file)
 
+    @property
+    def playlist(self) -> PlaylistOrigin | None:
+        """The YouTube playlist this Collection came from, if it is Linked."""
+        return None if self.name == SINGLES else self._load().metadata.playlist
+
+    def remembers(self, playlist_id: str) -> bool:
+        """Whether this Collection came from the YouTube playlist `playlist_id`."""
+        playlist = self.playlist
+        return playlist is not None and playlist.id == playlist_id
+
+    def _link(self, origin: PlaylistOrigin) -> None:
+        """Record `origin` as the playlist this Collection came from. The caller holds the
+        library lock. Raises NewerMetadataError if the metadata is from a newer version."""
+        stored = self._load()
+        stored.check_writable()
+        metadata = stored.metadata
+        if metadata.playlist is not None and _same_origin(metadata.playlist, origin):
+            return
+        # Keep what a later version may have added to the playlist record.
+        extra = metadata.playlist.model_extra if metadata.playlist is not None else None
+        merged = PlaylistOrigin.model_validate({**(extra or {}), **origin.model_dump()})
+        if stored.state == "unreadable":
+            self._set_aside_unreadable()
+        self._write(metadata.model_copy(update={"playlist": merged}))
+
     def _kind(self) -> CollectionKind:
         if self.name == SINGLES:
             return "singles"
         return "linked" if self._load().metadata.playlist is not None else "unlinked"
 
     def _video_files(self) -> list[Path]:
-        return [
-            path
-            for path in self._path.iterdir()
-            if not path.name.startswith(".")
-            and path.suffix.lower() in VIDEO_SUFFIXES
-            and path.is_file()
-        ]
+        return [path for path in self._path.iterdir() if _is_listed_video(path)]
+
+    def _is_video_file(self, file: str) -> bool:
+        """Whether `file` is exactly the name of a listed video in this folder."""
+        path = self._path / file
+        # The exact name must be listed: APFS would also accept it in another case.
+        return path.name == file and _is_listed_video(path) and path in self._path.iterdir()
 
     def _free_stem(self, wanted: str) -> str:
         # Compare case-insensitively: APFS is case-insensitive by default.
@@ -367,6 +419,27 @@ class _Stored:
                 "This Collection was last written by a newer version of the tool; "
                 "update the tool to add videos to it."
             )
+
+
+def _is_listed_video(path: Path) -> bool:
+    return (
+        not path.name.startswith(".") and path.suffix.lower() in VIDEO_SUFFIXES and path.is_file()
+    )
+
+
+def _same_origin(recorded: PlaylistOrigin, current: PlaylistOrigin) -> bool:
+    return (recorded.id, recorded.title, recorded.url) == (current.id, current.title, current.url)
+
+
+def _free_name(root: Path, wanted: str) -> str:
+    """`wanted`, or `wanted (n)` if a folder of that name (in any case) is already there."""
+    # Compare case-insensitively: APFS is case-insensitive by default.
+    taken = {p.name.casefold() for p in root.iterdir()} | {SINGLES.casefold()}
+    name, n = wanted, 1
+    while name.casefold() in taken:
+        n += 1
+        name = f"{wanted} ({n})"
+    return name
 
 
 def _stem_for(entry: VideoEntry) -> str:

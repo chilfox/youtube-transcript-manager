@@ -73,6 +73,17 @@ class Harness:
         """Register a video with the fake Video source and submit its URL."""
         return self.submit(self.video_source.add_video(video_id, title).url)
 
+    def collection(self, name: str) -> Path:
+        """A Collection folder under the default library root."""
+        return self.default_library_root / name
+
+    def update(self, collection: str) -> dict[str, Any]:
+        """Press Update on a Collection and return the Job it started."""
+        response = self.client.post(f"/api/collections/{quote(collection, safe='')}/update")
+        assert response.status_code == 200, response.text
+        job: dict[str, Any] = response.json()
+        return job
+
     def videos(self, collection: str) -> list[dict[str, Any]]:
         response = self.client.get(f"/api/collections/{quote(collection, safe='')}/videos")
         assert response.status_code == 200, response.text

@@ -1,4 +1,4 @@
-import { ChevronRight } from 'lucide-react'
+import { ChevronRight, RefreshCw } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
@@ -6,11 +6,47 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { getCollections, submitUrl, type Collection } from '@/lib/api'
+import {
+  getCollections,
+  submitUrl,
+  updateCollection,
+  type Collection,
+  type Job,
+} from '@/lib/api'
 import { useRefreshing } from '@/lib/useRefreshing'
 
 function countLabel(count: number): string {
   return count === 1 ? '1 video' : `${count} videos`
+}
+
+/** Tell the user how a Job went: per video for a few, as a summary for a playlist. */
+function reportJob(job: Job) {
+  const failed = job.videos.filter((video) => video.status === 'failed')
+  if (job.videos.length === 0) {
+    toast.info('There are no videos to download.')
+    return
+  }
+  if (job.videos.length <= 3) {
+    for (const video of job.videos) {
+      if (video.status === 'done') {
+        toast.success(`“${video.title}” is in ${video.collection}`)
+      } else {
+        toast.error(`“${video.title}” failed: ${video.error ?? 'unknown error'}`)
+      }
+    }
+    return
+  }
+  const collection = job.videos[0].collection
+  const done = job.videos.length - failed.length
+  if (failed.length === 0) {
+    toast.success(`${countLabel(done)} in ${collection}`)
+  } else {
+    toast.error(`${countLabel(done)} in ${collection}; ${failed.length} failed`, {
+      description: failed
+        .map((video) => `“${video.title}”: ${video.error ?? 'unknown error'}`)
+        .join('\n'),
+    })
+  }
 }
 
 function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
@@ -23,13 +59,7 @@ function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
     setWorking(true)
     try {
       const job = await submitUrl(url)
-      for (const video of job.videos) {
-        if (video.status === 'done') {
-          toast.success(`“${video.title}” is in ${video.collection}`)
-        } else {
-          toast.error(`“${video.title}” failed: ${video.error ?? 'unknown error'}`)
-        }
-      }
+      reportJob(job)
       if (job.videos.every((video) => video.status === 'done')) setUrl('')
       onSubmitted()
     } catch (error) {
@@ -42,8 +72,11 @@ function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
   return (
     <Card className="w-full">
       <CardHeader>
-        <CardTitle>Add a video</CardTitle>
-        <CardDescription>Paste a YouTube video URL to download it into Singles.</CardDescription>
+        <CardTitle>Add videos</CardTitle>
+        <CardDescription>
+          Paste a YouTube video URL to download it into Singles, or a playlist URL to download
+          the whole playlist into its own Collection.
+        </CardDescription>
       </CardHeader>
       <CardContent>
         <form onSubmit={submit} className="flex gap-2">
@@ -64,17 +97,54 @@ function SubmitCard({ onSubmitted }: { onSubmitted: () => void }) {
   )
 }
 
-function CollectionList({ collections }: { collections: Collection[] }) {
+/** Re-runs a Linked Collection from its playlist. */
+function UpdateButton({ collection, onUpdated }: { collection: string; onUpdated: () => void }) {
+  const [working, setWorking] = useState(false)
+
+  async function update() {
+    setWorking(true)
+    try {
+      reportJob(await updateCollection(collection))
+      onUpdated()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      className="w-24"
+      title={`Download what ${collection} is missing from its playlist`}
+      disabled={working}
+      onClick={() => void update()}
+    >
+      <RefreshCw className={working ? 'animate-spin' : undefined} aria-hidden />
+      {working ? 'Updating…' : 'Update'}
+    </Button>
+  )
+}
+
+function CollectionList({
+  collections,
+  onUpdated,
+}: {
+  collections: Collection[]
+  onUpdated: () => void
+}) {
   if (collections.length === 0) {
     return <p className="text-sm text-muted-foreground">No Collections yet.</p>
   }
   return (
     <ul className="-mx-2 divide-y">
       {collections.map((collection) => (
-        <li key={collection.name}>
+        <li key={collection.name} className="flex items-center gap-2">
           <Link
             to={`/collections/${encodeURIComponent(collection.name)}`}
-            className="flex items-center gap-3 rounded-md px-2 py-2.5 transition-colors hover:bg-muted"
+            className="flex min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-2.5 transition-colors hover:bg-muted"
           >
             <span className="min-w-0 flex-1 truncate font-medium">{collection.name}</span>
             <span className="shrink-0 text-sm text-muted-foreground">
@@ -82,6 +152,12 @@ function CollectionList({ collections }: { collections: Collection[] }) {
             </span>
             <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
           </Link>
+          {/* Only a Linked Collection has a playlist to update from; the rest keep the column. */}
+          {collection.kind === 'linked' ? (
+            <UpdateButton collection={collection.name} onUpdated={onUpdated} />
+          ) : (
+            <span className="w-24 shrink-0" aria-hidden />
+          )}
         </li>
       ))}
     </ul>
@@ -107,7 +183,7 @@ export function LibraryPage() {
               Could not load Collections: {collections.message}
             </p>
           ) : (
-            <CollectionList collections={collections.value} />
+            <CollectionList collections={collections.value} onUpdated={reload} />
           )}
         </CardContent>
       </Card>

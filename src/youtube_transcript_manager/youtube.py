@@ -28,16 +28,13 @@ from youtube_transcript_manager.adapters import (
     VideoDetails,
     VideoEntry,
     VideoSourceError,
+    playlist_url,
     watch_url,
 )
 
 _log = logging.getLogger(__name__)
 
 Info = dict[str, Any]
-
-
-def playlist_url(playlist_id: str) -> str:
-    return f"https://www.youtube.com/playlist?list={playlist_id}"
 
 
 def format_selector(max_height: int) -> str:
