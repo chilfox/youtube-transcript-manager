@@ -2,19 +2,59 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from youtube_transcript_manager.adapters import Adapters
+from youtube_transcript_manager.jobs import Job, Jobs, UnsupportedSubmissionError
+from youtube_transcript_manager.library import (
+    CollectionKind,
+    Library,
+    LibraryVideo,
+    NotFoundError,
+)
 from youtube_transcript_manager.settings import (
     DEFAULT_LIBRARY_ROOT,
     InvalidSettingsError,
     Settings,
     SettingsStore,
 )
+
+
+class Submission(BaseModel):
+    url: str
+
+
+class CollectionOut(BaseModel):
+    name: str
+    kind: CollectionKind
+    video_count: int
+
+
+class VideoOut(BaseModel):
+    # Identifies the video within its Collection (it is the file name).
+    file: str
+    title: str
+    video_id: str | None
+    url: str | None
+    index: int | None
+    added_at: datetime
+
+    @classmethod
+    def of(cls, video: LibraryVideo) -> VideoOut:
+        return cls(
+            file=video.file,
+            title=video.title,
+            video_id=video.video_id,
+            url=video.url,
+            index=video.index,
+            added_at=video.added_at,
+        )
 
 
 def create_app(
@@ -32,11 +72,41 @@ def create_app(
     """
     store = SettingsStore(settings_path, default_library_root=default_library_root)
     app = FastAPI(title="YouTube Transcript Manager")
-    app.state.adapters = adapters
+    library = Library(lambda: Path(store.get().library_root))
+    jobs = Jobs(library, adapters.video_source, store.get)
 
     @app.exception_handler(InvalidSettingsError)
     async def invalid_settings(_: Request, exc: InvalidSettingsError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc), "fields": exc.fields})
+
+    @app.exception_handler(UnsupportedSubmissionError)
+    async def unsupported(_: Request, exc: UnsupportedSubmissionError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(NotFoundError)
+    async def not_found(_: Request, exc: NotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.post("/api/jobs")
+    def submit(submission: Submission) -> Job:
+        return jobs.submit(submission.url.strip())
+
+    @app.get("/api/collections")
+    def list_collections() -> list[CollectionOut]:
+        return [
+            CollectionOut(name=c.name, kind=c.kind, video_count=c.video_count)
+            for c in library.collections()
+        ]
+
+    @app.get("/api/collections/{collection}/videos")
+    def list_videos(collection: str) -> list[VideoOut]:
+        return [VideoOut.of(v) for v in library.collection(collection).videos()]
+
+    @app.post("/api/collections/{collection}/videos/{file}/open", status_code=204)
+    def open_video(collection: str, file: str) -> Response:
+        # The path comes from the library listing, never from the client.
+        adapters.opener.open(library.collection(collection).video(file).path)
+        return Response(status_code=204)
 
     @app.get("/api/settings")
     def get_settings() -> Settings:

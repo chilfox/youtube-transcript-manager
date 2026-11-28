@@ -1,0 +1,92 @@
+"""Jobs: the work triggered by submitting one URL.
+
+For now a Job runs to completion inside `submit`, one video at a time. Each video is
+downloaded into a hidden work folder and only moved into its Collection once complete.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from youtube_transcript_manager.adapters import (
+    DownloadOptions,
+    Playlist,
+    VideoEntry,
+    VideoSource,
+    VideoSourceError,
+)
+from youtube_transcript_manager.library import Collection, Library
+from youtube_transcript_manager.settings import Settings
+
+VideoStatus = Literal["done", "failed"]
+
+
+class UnsupportedSubmissionError(Exception):
+    """The URL cannot become a Job. `str()` is a message for the user."""
+
+
+@dataclass(frozen=True)
+class JobVideo:
+    video_id: str
+    title: str
+    collection: str
+    status: VideoStatus
+    # The video's file in its Collection once done.
+    file: str | None = None
+    # Why the video failed, for the user.
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class Job:
+    url: str
+    videos: tuple[JobVideo, ...]
+
+
+class Jobs:
+    def __init__(
+        self,
+        library: Library,
+        video_source: VideoSource,
+        settings: Callable[[], Settings],
+    ) -> None:
+        self._library = library
+        self._video_source = video_source
+        self._settings = settings
+
+    def submit(self, url: str) -> Job:
+        """Resolve `url` and download what it points to. Raises UnsupportedSubmissionError."""
+        try:
+            resolved = self._video_source.resolve(url)
+        except VideoSourceError as exc:
+            raise UnsupportedSubmissionError(str(exc)) from exc
+        if isinstance(resolved, Playlist):
+            raise UnsupportedSubmissionError("Playlists are not supported yet.")
+        singles = self._library.singles()
+        return Job(url=url, videos=(self._download(singles, resolved.video),))
+
+    def _download(self, collection: Collection, entry: VideoEntry) -> JobVideo:
+        existing = collection.find(entry.id)
+        if existing is not None:
+            return JobVideo(entry.id, entry.title, collection.name, "done", existing.file)
+        settings = self._settings()
+        options = DownloadOptions(
+            max_height=settings.max_resolution, connections=settings.connections_per_video
+        )
+        work_dir = collection.work_dir(entry.id)
+        try:
+            downloaded = self._video_source.download(entry.id, work_dir, options, _ignore)
+        except VideoSourceError as exc:
+            collection.discard_work(entry.id)
+            return JobVideo(entry.id, entry.title, collection.name, "failed", error=str(exc))
+        except BaseException:
+            collection.discard_work(entry.id)
+            raise
+        video = collection.add(entry, downloaded.file)
+        return JobVideo(entry.id, entry.title, collection.name, "done", video.file)
+
+
+def _ignore(_: float) -> None:
+    """Progress is not reported until Jobs run in the background."""

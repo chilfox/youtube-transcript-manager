@@ -57,3 +57,57 @@ export function getSettings(): Promise<Settings> {
 export function updateSettings(settings: Settings): Promise<Settings> {
   return request<Settings>('/api/settings', { method: 'PUT', body: JSON.stringify(settings) })
 }
+
+export type CollectionKind = 'singles' | 'playlist' | 'folder'
+
+export interface Collection {
+  name: string
+  kind: CollectionKind
+  video_count: number
+}
+
+export interface Video {
+  /** Identifies the video within its Collection. */
+  file: string
+  title: string
+  video_id: string | null
+  url: string | null
+  index: number | null
+  added_at: string
+}
+
+export interface JobVideo {
+  video_id: string
+  title: string
+  collection: string
+  status: 'done' | 'failed'
+  file: string | null
+  error: string | null
+}
+
+export interface Job {
+  url: string
+  videos: JobVideo[]
+}
+
+export function submitUrl(url: string): Promise<Job> {
+  return request<Job>('/api/jobs', { method: 'POST', body: JSON.stringify({ url }) })
+}
+
+export function getCollections(): Promise<Collection[]> {
+  return request<Collection[]>('/api/collections')
+}
+
+function collectionPath(collection: string): string {
+  return `/api/collections/${encodeURIComponent(collection)}`
+}
+
+export function getVideos(collection: string): Promise<Video[]> {
+  return request<Video[]>(`${collectionPath(collection)}/videos`)
+}
+
+export function openVideo(collection: string, file: string): Promise<void> {
+  return request<void>(`${collectionPath(collection)}/videos/${encodeURIComponent(file)}/open`, {
+    method: 'POST',
+  })
+}

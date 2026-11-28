@@ -11,17 +11,14 @@ from pathlib import Path
 
 import uvicorn
 
-from youtube_transcript_manager.adapters import Adapters, MacOpener, Segment, VideoSource
+from youtube_transcript_manager.adapters import Adapters, MacOpener, Segment
 from youtube_transcript_manager.app import create_app
 from youtube_transcript_manager.settings import SettingsDocumentError
+from youtube_transcript_manager.youtube import YtDlpVideoSource
 
 HOST = "127.0.0.1"
 PORT = 8765
 SETTINGS_FILENAME = "settings.json"
-
-
-class _PendingVideoSource(VideoSource):
-    """Placeholder until the yt-dlp Video source lands."""
 
 
 class _PendingTranscriber:
@@ -33,7 +30,7 @@ class _PendingTranscriber:
 
 def production_adapters() -> Adapters:
     return Adapters(
-        video_source=_PendingVideoSource(),
+        video_source=YtDlpVideoSource(),
         transcriber_factory=_PendingTranscriber,
         opener=MacOpener(),
     )

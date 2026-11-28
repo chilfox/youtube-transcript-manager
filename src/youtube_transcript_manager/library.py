@@ -1,0 +1,338 @@
+"""Library: the only module that knows the on-disk layout under the library root.
+
+Layout::
+
+    <library root>/
+        Singles/                      videos submitted on their own
+            .ytm-collection.json      Collection metadata (see `CollectionMetadata`)
+            .partial/<video id>/      work folder of an unfinished download
+            Title.mp4
+        <Playlist title>/
+            ...
+
+Every non-hidden folder under the root is a Collection, and every non-hidden video file
+directly inside it is a video, so whatever is added or removed in Finder shows up on the
+next listing. The metadata adds what files can't say (YouTube ids, titles, source URLs);
+hidden entries (metadata, unfinished downloads) are never listed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from youtube_transcript_manager.adapters import VideoEntry
+
+SINGLES = "Singles"
+METADATA_FILENAME = ".ytm-collection.json"
+WORK_DIRNAME = ".partial"
+VIDEO_SUFFIXES = frozenset({".mp4", ".m4v", ".mov", ".mkv", ".webm"})
+
+# APFS limits a name to 255 bytes (UTF-8, so ~85 CJK characters). Leave room for a
+# collision marker like " (12)" and the longest sibling suffix (".mp4", ".srt", ...).
+_MAX_STEM_BYTES = 255 - len(" (999)") - len(".partial")
+
+CollectionKind = Literal["singles", "playlist", "folder"]
+TranscriptSource = Literal["youtube", "speech_model"]
+
+
+class VideoRecord(BaseModel):
+    """What the metadata remembers about one downloaded video."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    title: str
+    # The video's own watch URL.
+    url: str
+    # 1-based playlist position; None in Singles.
+    index: int | None = None
+    # File name of the video inside the Collection; its Transcript shares the stem.
+    file: str
+    downloaded_at: datetime
+    # Where the video's Transcript came from; None until it has one.
+    transcript_source: TranscriptSource | None = None
+
+
+class CollectionMetadata(BaseModel):
+    """The per-Collection metadata document, persisted in the user's library.
+
+    `format` is bumped on incompatible changes so old libraries can be migrated. For a
+    playlist, `source_url`, `playlist_id` and `playlist_title` identify where it came from
+    (matched by id, so a renamed playlist maps to the same Collection). Singles has none;
+    each video carries its own `url`.
+    """
+
+    format: Literal[1] = 1
+    kind: Literal["singles", "playlist"]
+    source_url: str | None = None
+    playlist_id: str | None = None
+    playlist_title: str | None = None
+    videos: list[VideoRecord] = []
+
+
+@dataclass(frozen=True)
+class CollectionSummary:
+    name: str
+    kind: CollectionKind
+    video_count: int
+
+
+@dataclass(frozen=True)
+class LibraryVideo:
+    """A video file in a Collection. `file` (its name) identifies it within the Collection.
+    YouTube facts are None for videos the tool did not download (e.g. added in Finder);
+    `added_at` is the download time, or the file's modification time for those."""
+
+    file: str
+    title: str
+    video_id: str | None
+    url: str | None
+    index: int | None
+    added_at: datetime
+    path: Path
+
+
+class NotFoundError(Exception):
+    """No such Collection or video in the current library."""
+
+
+def sanitize_title(title: str) -> str:
+    """Turn a YouTube title into a safe file stem. Chinese (and any other) letters are
+    kept; characters illegal in file names become full-width lookalikes."""
+    text = unicodedata.normalize("NFC", title)
+    # Control characters (tabs, newlines, NUL, ...) become spaces, then runs of spaces one.
+    text = "".join(
+        " " if unicodedata.category(ch) == "Cc" else _SUBSTITUTES.get(ch, ch) for ch in text
+    )
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    text = _truncate_utf8(text, _MAX_STEM_BYTES).rstrip(" .")
+    return text or "Untitled"
+
+
+_SUBSTITUTES = {
+    "/": "⧸",
+    "\\": "⧹",
+    ":": "：",
+    "*": "＊",
+    "?": "？",
+    '"': "＂",
+    "<": "＜",
+    ">": "＞",
+    "|": "｜",
+}
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode()
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode(errors="ignore")
+
+
+class Library:
+    """The library under the current library root. The root is read on every call, so a
+    changed root is reflected immediately and nothing under the old root is touched."""
+
+    def __init__(self, root: Callable[[], Path]) -> None:
+        self._root = root
+        # Serialises naming and metadata writes, which read-modify-write shared state.
+        self._lock = threading.Lock()
+
+    def collections(self) -> list[CollectionSummary]:
+        root = self._root()
+        if not root.is_dir():
+            return []
+        found = [
+            Collection(path, self._lock).summary()
+            for path in root.iterdir()
+            if path.is_dir() and not path.name.startswith(".")
+        ]
+        return sorted(found, key=lambda c: (c.name != SINGLES, c.name.casefold()))
+
+    def collection(self, name: str) -> Collection:
+        """The Collection named `name` (as listed). Raises NotFoundError."""
+        root = self._root()
+        for path in root.iterdir() if root.is_dir() else ():
+            if path.name == name and path.is_dir() and not path.name.startswith("."):
+                return Collection(path, self._lock)
+        raise NotFoundError(f"No Collection named {name!r}")
+
+    def singles(self) -> Collection:
+        """The Singles Collection, created if needed."""
+        path = self._root() / SINGLES
+        path.mkdir(parents=True, exist_ok=True)
+        return Collection(path, self._lock)
+
+
+class Collection:
+    """One Collection folder. Obtained from `Library`; pinned to its folder, so work in
+    progress is not redirected by a library root change."""
+
+    def __init__(self, path: Path, lock: threading.Lock) -> None:
+        self._path = path
+        self._lock = lock
+
+    @property
+    def name(self) -> str:
+        return self._path.name
+
+    def summary(self) -> CollectionSummary:
+        return CollectionSummary(self.name, self._kind(), len(self._video_files()))
+
+    def videos(self) -> list[LibraryVideo]:
+        """Videos in display order: Singles newest first, others by playlist position."""
+        records = {r.file: r for r in self._metadata().videos}
+        videos = [_video(path, records.get(path.name)) for path in self._video_files()]
+        if self._kind() == "singles":
+            return sorted(videos, key=lambda v: v.added_at, reverse=True)
+        return sorted(videos, key=lambda v: (v.index is None, v.index or 0, v.file.casefold()))
+
+    def video(self, file: str) -> LibraryVideo:
+        """The video whose file name is `file` (as listed). Raises NotFoundError."""
+        for video in self.videos():
+            if video.file == file:
+                return video
+        raise NotFoundError(f"No video {file!r} in {self.name}")
+
+    def find(self, video_id: str) -> LibraryVideo | None:
+        """The downloaded video with this YouTube id, if its file is still here."""
+        return next((v for v in self.videos() if v.video_id == video_id), None)
+
+    def work_dir(self, video_id: str) -> Path:
+        """A fresh, empty hidden folder to download `video_id` into."""
+        work = self._path / WORK_DIRNAME / video_id
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        return work
+
+    def discard_work(self, video_id: str) -> None:
+        """Remove what an unfinished download of `video_id` left behind."""
+        work = self._path / WORK_DIRNAME
+        shutil.rmtree(work / video_id, ignore_errors=True)
+        _remove_if_empty(work)
+
+    def add(self, entry: VideoEntry, downloaded: Path) -> LibraryVideo:
+        """Move a finished download into the Collection under a fresh, collision-free name
+        and record it in the metadata. The rename is atomic, so the video appears whole."""
+        with self._lock:
+            stem = self._free_stem(_stem_for(entry))
+            target = self._path / f"{stem}{downloaded.suffix.lower()}"
+            downloaded.replace(target)
+            record = VideoRecord(
+                id=entry.id,
+                title=entry.title,
+                url=entry.url,
+                index=entry.index,
+                file=target.name,
+                downloaded_at=datetime.now(UTC),
+            )
+            metadata = self._metadata()
+            kept = [r for r in metadata.videos if r.id != entry.id and r.file != target.name]
+            self._write_metadata(metadata.model_copy(update={"videos": [*kept, record]}))
+        self.discard_work(entry.id)
+        return _video(target, record)
+
+    def _kind(self) -> CollectionKind:
+        if self.name == SINGLES:
+            return "singles"
+        return "playlist" if self._metadata_path.exists() else "folder"
+
+    def _video_files(self) -> list[Path]:
+        return [
+            path
+            for path in self._path.iterdir()
+            if not path.name.startswith(".")
+            and path.suffix.lower() in VIDEO_SUFFIXES
+            and path.is_file()
+        ]
+
+    def _free_stem(self, wanted: str) -> str:
+        # Compare case-insensitively: APFS is case-insensitive by default.
+        taken = {p.stem.casefold() for p in self._path.iterdir() if not p.name.startswith(".")}
+        stem, n = wanted, 1
+        while stem.casefold() in taken:
+            n += 1
+            stem = f"{wanted} ({n})"
+        return stem
+
+    @property
+    def _metadata_path(self) -> Path:
+        return self._path / METADATA_FILENAME
+
+    def _metadata(self) -> CollectionMetadata:
+        """The stored metadata, or empty metadata if there is none or it is unreadable."""
+        try:
+            return CollectionMetadata.model_validate_json(self._metadata_path.read_bytes())
+        except (OSError, ValidationError):
+            return CollectionMetadata(kind="singles" if self.name == SINGLES else "playlist")
+
+    def _write_metadata(self, metadata: CollectionMetadata) -> None:
+        path = self._metadata_path
+        if path.exists() and not _readable(path):
+            # Keep an unreadable document aside rather than silently overwriting it.
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            path.replace(path.with_name(f"{path.name}.unreadable-{stamp}"))
+        document = metadata.model_dump(mode="json")
+        fd, tmp = tempfile.mkstemp(dir=self._path, prefix=f"{METADATA_FILENAME}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(document, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            Path(tmp).replace(path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+
+def _stem_for(entry: VideoEntry) -> str:
+    title = sanitize_title(entry.title)
+    return title if entry.index is None else f"{entry.index:03d} - {title}"
+
+
+def _video(path: Path, record: VideoRecord | None) -> LibraryVideo:
+    if record is None:
+        return LibraryVideo(
+            file=path.name,
+            title=path.stem,
+            video_id=None,
+            url=None,
+            index=None,
+            added_at=datetime.fromtimestamp(path.stat().st_mtime, UTC),
+            path=path,
+        )
+    return LibraryVideo(
+        file=path.name,
+        title=record.title,
+        video_id=record.id,
+        url=record.url,
+        index=record.index,
+        added_at=record.downloaded_at,
+        path=path,
+    )
+
+
+def _readable(path: Path) -> bool:
+    try:
+        CollectionMetadata.model_validate_json(path.read_bytes())
+    except (OSError, ValidationError):
+        return False
+    return True
+
+
+def _remove_if_empty(folder: Path) -> None:
+    with contextlib.suppress(OSError):
+        folder.rmdir()

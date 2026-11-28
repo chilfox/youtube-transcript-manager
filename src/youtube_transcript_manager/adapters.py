@@ -1,8 +1,7 @@
 """Adapter boundary: the three things that touch the outside world.
 
 The app factory receives an `Adapters` bundle, so tests inject fakes and the
-console command injects the real implementations. Each protocol grows its methods
-in the ticket that first needs them.
+console command injects the real implementations.
 """
 
 from __future__ import annotations
@@ -14,9 +13,104 @@ from pathlib import Path
 from typing import Protocol
 
 
+@dataclass(frozen=True)
+class VideoEntry:
+    """One video a URL resolved to. `index` is its 1-based playlist position, or None for a
+    video submitted on its own. `url` is the video's canonical watch URL."""
+
+    id: str
+    title: str
+    url: str
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class SingleVideo:
+    """A URL that resolved to one video."""
+
+    video: VideoEntry
+
+
+@dataclass(frozen=True)
+class Playlist:
+    """A URL that resolved to a playlist. `url` is the canonical playlist URL."""
+
+    id: str
+    title: str
+    url: str
+    entries: tuple[VideoEntry, ...]
+
+
+@dataclass(frozen=True)
+class SubtitleTrack:
+    """A subtitle track YouTube offers for a video. `language` is YouTube's language key as
+    reported (e.g. "zh", "zh-TW", "en"); `automatic` marks auto-generated tracks."""
+
+    language: str
+    automatic: bool
+
+
+@dataclass(frozen=True)
+class VideoDetails:
+    """What a full look at one video reveals. `language` is None when YouTube does not
+    report it."""
+
+    id: str
+    title: str
+    language: str | None
+    subtitle_tracks: tuple[SubtitleTrack, ...]
+
+
+@dataclass(frozen=True)
+class DownloadOptions:
+    """How to download: the tallest video stream allowed, and how many connections to split
+    one download across."""
+
+    max_height: int
+    connections: int
+
+
+@dataclass(frozen=True)
+class DownloadedVideo:
+    """A finished download: an H.264/AAC MP4 inside the work folder, plus the video's
+    details (gathered by the same extraction, so no second request is needed)."""
+
+    file: Path
+    details: VideoDetails
+
+
+class VideoSourceError(Exception):
+    """The Video source could not do what was asked. `str()` is a reason meant for the
+    user."""
+
+
 class VideoSource(Protocol):
-    """Resolves a URL into a playlist or single video, downloads one video to a target
-    path with progress callbacks, and fetches one subtitle track (yt-dlp in production)."""
+    """YouTube, as the rest of the tool sees it (yt-dlp in production)."""
+
+    def resolve(self, url: str) -> SingleVideo | Playlist:
+        """Resolve a URL into one video or a playlist with its entries in order."""
+        ...
+
+    def probe(self, video_id: str) -> VideoDetails:
+        """Look up one video's language and subtitle tracks without downloading it."""
+        ...
+
+    def download(
+        self,
+        video_id: str,
+        work_dir: Path,
+        options: DownloadOptions,
+        on_progress: Callable[[float], None],
+    ) -> DownloadedVideo:
+        """Download one video into `work_dir`, an empty folder owned by the caller, reporting
+        progress as a fraction from 0 to 1. Format policy: H.264 video + AAC audio at or below
+        `options.max_height`, merged to MP4; otherwise the best stream at or below it,
+        converted to MP4. Everything written, finished or not, stays inside `work_dir`."""
+        ...
+
+    def fetch_subtitle(self, video_id: str, track: SubtitleTrack, work_dir: Path) -> Path:
+        """Download one subtitle track into `work_dir` as WebVTT and return its path."""
+        ...
 
 
 @dataclass(frozen=True)

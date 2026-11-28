@@ -6,8 +6,11 @@ lets you browse and open them from a dashboard on `http://127.0.0.1:8765`.
 
 ## Setup
 
-Requirements: [uv](https://docs.astral.sh/uv/), and Node.js managed with
-[fnm](https://github.com/Schniz/fnm) plus [pnpm](https://pnpm.io/).
+Requirements: [uv](https://docs.astral.sh/uv/), Node.js managed with
+[fnm](https://github.com/Schniz/fnm) plus [pnpm](https://pnpm.io/), and
+[ffmpeg](https://ffmpeg.org/) plus [Deno](https://deno.com/) on the `PATH`
+(`brew install ffmpeg deno`). ffmpeg merges and converts downloads; yt-dlp runs its YouTube
+challenge solver on Deno.
 
 ```sh
 # Backend (Python and its dependencies, pinned by uv.lock)
@@ -35,6 +38,23 @@ default browser. Pass `--no-browser` to skip opening the browser.
 Settings are saved to `settings.json` in the project folder (gitignored). On first launch they
 default to a library root of `~/Movies/YouTube Transcript Manager`, 720p, YouTube subtitles on,
 3 concurrent downloads, 4 connections per video and 1 transcription worker.
+
+## Library layout
+
+Each Collection is a folder under the library root. Videos submitted on their own go to
+`Singles`, named by their title. Characters that file names can't contain are replaced with
+full-width lookalikes (`:` becomes `：`), and two videos with the same title get distinct names
+(`Title.mp4`, `Title (2).mp4`). Each Collection keeps its metadata in a hidden
+`.ytm-collection.json`; unfinished downloads live in a hidden `.partial` folder and only appear
+once complete. Videos and Collections you add or remove in Finder show up in the dashboard.
+
+## Upgrading yt-dlp
+
+When YouTube changes and downloads start failing, upgrade yt-dlp (and its challenge solver):
+
+```sh
+uv lock --upgrade-package yt-dlp --upgrade-package yt-dlp-ejs && uv sync
+```
 
 ## Development
 

@@ -10,6 +10,7 @@ dependencies = [
     "fastapi>=0.165.0",
     "pydantic>=2.14.4",
     "uvicorn[standard]>=0.54.0",
+    "yt-dlp[default]>=2026.11.23",
 ]
 
 [project.scripts]
@@ -42,8 +43,16 @@ extend-exclude = ["frontend"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "N", "PTH", "ASYNC"]
+# Full-width punctuation is normal in Chinese titles, and file names use these lookalikes
+# in place of characters that file names cannot contain.
+allowed-confusables = ["⧸", "⧹", "：", "＊", "？", "＂", "＜", "＞", "｜"]
 
 [tool.mypy]
 strict = true
 files = ["src", "tests"]
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# yt-dlp ships no type information.
+module = ["yt_dlp", "yt_dlp.*"]
+ignore_missing_imports = true

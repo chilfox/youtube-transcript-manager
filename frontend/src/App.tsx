@@ -2,6 +2,7 @@ import { BrowserRouter, NavLink, Route, Routes } from 'react-router'
 
 import { Toaster } from '@/components/ui/sonner'
 import { cn } from '@/lib/utils'
+import { CollectionPage } from '@/pages/CollectionPage'
 import { LibraryPage } from '@/pages/LibraryPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 
@@ -39,6 +40,7 @@ export default function App() {
         <main className="mx-auto max-w-3xl px-6 py-8">
           <Routes>
             <Route path="/" element={<LibraryPage />} />
+            <Route path="/collections/:name" element={<CollectionPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>
         </main>
